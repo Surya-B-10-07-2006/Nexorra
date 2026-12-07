@@ -1,7 +1,9 @@
 import type { ReactNode } from "react";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { currentUser, logOut, sessionExpired, snapshot, subscribe } from "@/lib/studio";
+import { useCurrentUserState } from "@/lib/auth/use-current-user";
+import { getSupabaseClient } from "@/lib/supabase";
+import { clearAuthUser, snapshot, subscribe } from "@/lib/studio";
 
 export function useStudio() {
   return useSyncExternalStore(subscribe, snapshot, snapshot);
@@ -16,15 +18,16 @@ export function useReady() {
 export function Shell({ children }: { children: ReactNode }) {
   const ready = useReady();
   const navigate = useNavigate();
+  const { user, isPending } = useCurrentUserState();
   useStudio();
-  const user = ready ? currentUser() : null;
-  const expired = ready && sessionExpired();
 
   useEffect(() => {
-    if (ready && !currentUser()) navigate({ to: "/login" });
-  }, [ready, navigate, user]);
+    if (ready && !isPending && !user) {
+      navigate({ to: "/login" });
+    }
+  }, [ready, isPending, user, navigate]);
 
-  if (!ready || !user) {
+  if (!ready || isPending || !user) {
     return (
       <main className="mx-auto max-w-5xl px-4 py-10">
         <div className="skel h-8 w-40" />
@@ -52,20 +55,19 @@ export function Shell({ children }: { children: ReactNode }) {
             </Link>
             <button
               className="btn btn-ghost min-h-11"
-              onClick={() => {
-                logOut();
-                navigate({ to: "/" });
+              onClick={async () => {
+                try {
+                  await getSupabaseClient().auth.signOut();
+                } finally {
+                  clearAuthUser();
+                  navigate({ to: "/" });
+                }
               }}
             >
               Log out
             </button>
           </nav>
         </div>
-        {expired ? (
-          <p className="bg-warn px-4 py-2 text-center text-sm text-primary-ink">
-            Session expired. Sign in again to continue.
-          </p>
-        ) : null}
       </header>
       <div className="mx-auto max-w-6xl px-4 py-6">{children}</div>
     </div>

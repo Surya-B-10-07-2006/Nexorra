@@ -1,22 +1,23 @@
+import { getSupabaseClient } from "@/lib/supabase";
+
 const API = (import.meta.env.VITE_API_URL || "/pipeline").replace(/\/$/, "");
 
 export function apiBaseUrl(): string {
   return API;
 }
 
-export function apiToken(): string | null {
-  if (typeof localStorage === "undefined") return null;
-  return localStorage.getItem("nexorra.token");
-}
-
-export function setApiToken(token: string | null) {
-  if (token) localStorage.setItem("nexorra.token", token);
-  else localStorage.removeItem("nexorra.token");
+export async function apiToken(): Promise<string | null> {
+  try {
+    const { data } = await getSupabaseClient().auth.getSession();
+    return data.session?.access_token ?? null;
+  } catch {
+    return null;
+  }
 }
 
 export async function apiFetch(path: string, init: RequestInit = {}) {
   const headers = new Headers(init.headers);
-  const token = apiToken();
+  const token = await apiToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
   const response = await fetch(`${API}${path}`, { ...init, headers });
   const text = await response.text();
@@ -36,17 +37,6 @@ export async function apiFetch(path: string, init: RequestInit = {}) {
     throw new Error(message);
   }
   return body;
-}
-
-export async function apiAuth(mode: "signup" | "login", payload: { name?: string; email: string; password: string }) {
-  const body = await apiFetch(mode === "signup" ? "/auth/signup" : "/auth/login", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  const token = (body as { token: string }).token;
-  setApiToken(token);
-  return body as { token: string; user: { id: string; email: string; name: string } };
 }
 
 export function rememberGpu(assetId: string, jobId: string) {
@@ -77,7 +67,7 @@ export function lastGpu(): { assetId: string; jobId: string } | null {
 
 export async function downloadServerExport(assetId: string, filename: "model.glb" | "model.obj" | "model.stl") {
   const headers = new Headers();
-  const token = apiToken();
+  const token = await apiToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
   const path = filename === "model.glb" ? `/assets/${assetId}/model` : `/assets/${assetId}/export/${filename}`;
   const response = await fetch(`${API}${path}`, { headers });

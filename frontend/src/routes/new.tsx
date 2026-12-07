@@ -69,7 +69,7 @@ function NewPage() {
   async function generateOnGpu() {
     if (!project) return;
     setGpuNote("");
-    if (!apiToken()) {
+    if (!(await apiToken())) {
       setGpuNote("Backend not signed in — running Preview (not reconstructed) in browser.");
       try {
         enqueueJob(project.id);

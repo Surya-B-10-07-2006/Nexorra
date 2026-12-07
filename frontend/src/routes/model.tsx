@@ -51,7 +51,7 @@ function ModelPage() {
 
     async function loadGlb() {
       const headers = new Headers();
-      const token = apiToken();
+      const token = await apiToken();
       if (token) headers.set("Authorization", `Bearer ${token}`);
       const response = await fetch(`${apiBaseUrl()}/assets/${activeAssetId}/model`, { headers });
       if (!response.ok) throw new Error(`Server GLB not ready (${response.status}).`);
@@ -120,7 +120,7 @@ function ModelPage() {
     const assetId = activeAssetId || lastGpu()?.assetId;
     if (!assetId) return;
     const headers = new Headers();
-    const token = apiToken();
+    const token = await apiToken();
     if (token) headers.set("Authorization", `Bearer ${token}`);
     const response = await fetch(`${apiBaseUrl()}/assets/${assetId}/model`, { headers });
     if (!response.ok) throw new Error("Server GLB is not ready.");

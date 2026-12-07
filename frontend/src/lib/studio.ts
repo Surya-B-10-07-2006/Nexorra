@@ -5,7 +5,6 @@ export type User = {
   id: string;
   email: string;
   name: string;
-  passwordHash: string;
   units: Units;
   exportFormat: ExportFormat;
 };
@@ -125,12 +124,6 @@ function uid(prefix: string) {
   return `${prefix}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
-async function hashPassword(password: string) {
-  const data = new TextEncoder().encode(`nexorra:${password}`);
-  const buf = await crypto.subtle.digest("SHA-256", data);
-  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
 export function currentUser(): User | null {
   const s = db.session;
   if (!s) return null;
@@ -142,39 +135,23 @@ export function sessionExpired(): boolean {
   return !!db.session && Date.now() > db.session.expiresAt;
 }
 
-export async function signUp(name: string, email: string, password: string) {
-  const e = email.trim().toLowerCase();
-  if (!e.includes("@") || password.length < 6 || name.trim().length < 2) {
-    throw err("AUTH_INVALID", "Name, a real email, and a password of at least 6 characters are required.");
-  }
-  if (db.users.some((u) => u.email === e)) {
-    throw err("AUTH_EXISTS", "An account with that email already exists.");
-  }
-  const user: User = {
-    id: uid("usr"),
-    email: e,
-    name: name.trim(),
-    passwordHash: await hashPassword(password),
-    units: "cm",
-    exportFormat: "glb",
-  };
-  db = { ...db, users: [...db.users, user], session: { userId: user.id, expiresAt: Date.now() + 7 * DAY } };
+export function syncAuthUser(authUser: { id: string; email?: string; user_metadata?: Record<string, unknown> }) {
+  const email = (authUser.email || "").trim().toLowerCase();
+  const metaName = authUser.user_metadata?.display_name ?? authUser.user_metadata?.name;
+  const name = typeof metaName === "string" && metaName.trim() ? metaName.trim() : email.split("@")[0] || "User";
+  const existing = db.users.find((u) => u.id === authUser.id);
+  const nextUser: User = existing
+    ? { ...existing, email: email || existing.email, name }
+    : { id: authUser.id, email, name, units: "cm", exportFormat: "glb" };
+  const users = existing
+    ? db.users.map((u) => (u.id === authUser.id ? nextUser : u))
+    : [...db.users, nextUser];
+  db = { ...db, users, session: { userId: authUser.id, expiresAt: Date.now() + 7 * DAY } };
   save();
-  return user;
+  return nextUser;
 }
 
-export async function logIn(email: string, password: string) {
-  const e = email.trim().toLowerCase();
-  const user = db.users.find((u) => u.email === e);
-  if (!user || user.passwordHash !== (await hashPassword(password))) {
-    throw err("AUTH_BAD", "Email or password is incorrect.");
-  }
-  db = { ...db, session: { userId: user.id, expiresAt: Date.now() + 7 * DAY } };
-  save();
-  return user;
-}
-
-export function logOut() {
+export function clearAuthUser() {
   db = { ...db, session: null };
   save();
 }
