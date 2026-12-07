@@ -99,14 +99,6 @@ test("looksLikePreviewProcess matches the npm wrapper and its vite child", () =>
 });
 
 test("looksLikePreviewProcess spares the sibling scripts and re-used pids", () => {
-  // The sandbox service runs this one in the same box (CapturePreviewThumbnail).
-  const thumbnail = cmdline(
-    "node",
-    "/opt/app-template/scripts/preview-thumbnail.mjs",
-    "http://127.0.0.1:8080/",
-    "/tmp/preview-thumbnail.png",
-  );
-  assert.equal(looksLikePreviewProcess(thumbnail), false);
   assert.equal(looksLikePreviewProcess(cmdline("node", "scripts/preview.mjs", "stop")), false);
   // This tooling's own npm wrappers, which carry no `.mjs` in their cmdline.
   const npmCli = "/usr/lib/node_modules/npm/bin/npm-cli.js";

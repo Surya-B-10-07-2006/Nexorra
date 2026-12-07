@@ -80,8 +80,7 @@ export function looksLikePreviewProcess(cmdline) {
     .split("\0")
     .filter(Boolean)
     .join(" ");
-  // The sandbox service runs scripts/preview-thumbnail.mjs in this box, and
-  // this script can be running concurrently: neither is ever a target.
+  // This script can be running concurrently: never target preview helper scripts.
   if (/\bpreview[\w-]*\.mjs\b/.test(argv)) return false;
   // The `npm run preview` wrapper (`npm-cli.js run preview`) and its vite child.
   // `preview` must be the whole script name: `run preview:stop`/`preview:restart`
