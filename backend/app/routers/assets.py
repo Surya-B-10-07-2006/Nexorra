@@ -29,13 +29,13 @@ def _parse_uuid(value: str, code: str, message: str, details: dict | None = None
 
 @router.post("/assets/{asset_id}/generate", response_model=GenerateResponse)
 def generate(asset_id: str, request: Request):
+    uid = user_id_from_request(request)
     db = request.app.state.db
     aid = _parse_uuid(asset_id, "ASSET_NOT_FOUND", "That asset does not exist.", {"asset_id": asset_id})
     with db.connection() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM assets WHERE id = %s", (aid,))
             asset = cur.fetchone()
-    uid = user_id_from_request(request, required=bool(asset and asset.get("user_id")))
     if not asset or not owns(asset, uid):
         raise APIError(404, "ASSET_NOT_FOUND", "That asset does not exist.", {"asset_id": asset_id})
     if uid and not allow_generate(request.app.state.generate_buckets, uid):
@@ -75,10 +75,15 @@ def get_job(job_id: str, request: Request):
 def _file(request: Request, asset_id: str, filename: str) -> Response:
     if filename not in OUTPUT_FILES:
         raise APIError(404, "OUTPUT_NOT_FOUND", "Unknown output file.", {"filename": filename})
+    uid = user_id_from_request(request)
     db = request.app.state.db
     aid = _parse_uuid(asset_id, "ASSET_NOT_FOUND", "That asset does not exist.", {"asset_id": asset_id})
     with db.connection() as conn:
         with conn.cursor() as cur:
+            cur.execute("SELECT id, user_id FROM assets WHERE id = %s", (aid,))
+            asset = cur.fetchone()
+            if not asset or not owns(asset, uid):
+                raise APIError(404, "ASSET_NOT_FOUND", "That asset does not exist.", {"asset_id": asset_id})
             cur.execute(
                 "SELECT id FROM jobs WHERE asset_id = %s AND status = 'done' LIMIT 1",
                 (aid,),
@@ -122,14 +127,14 @@ class MaterialBody(BaseModel):
 
 @router.get("/assets/{asset_id}/export-check")
 def export_check(asset_id: str, request: Request):
-    uid = user_id_from_request(request, required=False)
+    uid = user_id_from_request(request)
     aid = _parse_uuid(asset_id, "ASSET_NOT_FOUND", "That asset is not on this account.")
     db = request.app.state.db
     with db.connection() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM assets WHERE id = %s", (aid,))
             asset = cur.fetchone()
-    if asset and asset.get("user_id") and not owns(asset, uid):
+    if not asset or not owns(asset, uid):
         raise APIError(404, "ASSET_NOT_FOUND", "That asset is not on this account.")
     storage = request.app.state.storage
     obj = storage.get(output_key(aid, "model.obj"))
@@ -137,27 +142,27 @@ def export_check(asset_id: str, request: Request):
     if obj is None and stl is None:
         raise APIError(409, "NOT_READY", "Export checks need a finished mesh.")
     units = "cm"
-    if asset and asset.get("user_id"):
+    if asset.get("user_id"):
         with db.connection() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT units FROM users WHERE id = %s", (str(asset["user_id"]),))
-                user = cur.fetchone()
-        if user:
-            units = user.get("units", "cm")
+                cur.execute("SELECT units FROM profiles WHERE id = %s", (str(asset["user_id"]),))
+                profile = cur.fetchone()
+        if profile:
+            units = profile.get("units", "cm")
     text = obj.decode("utf-8", errors="replace") if obj else None
     return {"checks": export_checks(text, stl, units)}
 
 
 @router.post("/assets/{asset_id}/versions")
 def save_version(asset_id: str, body: MaterialBody, request: Request):
-    uid = user_id_from_request(request, required=False)
+    uid = user_id_from_request(request)
     aid = _parse_uuid(asset_id, "ASSET_NOT_FOUND", "That asset is not on this account.")
     db = request.app.state.db
     with db.connection() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM assets WHERE id = %s", (aid,))
             asset = cur.fetchone()
-    if not asset or (asset.get("user_id") and not owns(asset, uid)):
+    if not asset or not owns(asset, uid):
         raise APIError(404, "ASSET_NOT_FOUND", "That asset is not on this account.")
     glb = request.app.state.storage.get(output_key(aid, "model.glb"))
     if glb is None:
@@ -189,13 +194,13 @@ def save_version(asset_id: str, body: MaterialBody, request: Request):
 
 @router.get("/versions/{version_id}")
 def get_version(version_id: str, request: Request):
-    uid = user_id_from_request(request, required=False)
+    uid = user_id_from_request(request)
     vid = _parse_uuid(version_id, "VERSION_NOT_FOUND", "That version does not exist.")
     with request.app.state.db.connection() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM versions WHERE id = %s", (vid,))
             doc = cur.fetchone()
-    if not doc or (doc.get("user_id") and not owns(doc, uid)):
+    if not doc or not owns(doc, uid):
         raise APIError(404, "VERSION_NOT_FOUND", "That version does not exist.")
     data = request.app.state.storage.get(doc["glb_key"])
     if data is None:

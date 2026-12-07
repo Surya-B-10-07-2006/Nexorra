@@ -39,12 +39,11 @@ def load_root_env(env_path: Path = ROOT_ENV_PATH) -> None:
 
 
 def validate_secrets(env: Mapping[str, str] | None = None) -> None:
-    """Fail fast on startup if JWT_SECRET or WORKER_TOKEN is missing or shorter than 32 chars."""
+    """Fail fast on startup if WORKER_TOKEN is missing or shorter than 32 chars."""
     source = os.environ if env is None else env
-    for name in ("JWT_SECRET", "WORKER_TOKEN"):
-        value = source.get(name, "")
-        if not value or len(value) < 32:
-            raise RuntimeError(f"{name} must be set and at least 32 characters long")
+    value = source.get("WORKER_TOKEN", "")
+    if not value or len(value) < 32:
+        raise RuntimeError("WORKER_TOKEN must be set and at least 32 characters long")
 
 
 def create_app(db=None, storage=None) -> FastAPI:
