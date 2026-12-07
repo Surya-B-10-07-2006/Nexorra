@@ -1,74 +1,75 @@
 # Nexorra
 
-Nexorra is a 3D asset generation studio and pipeline that turns prompts and reference images into 3D meshes. It pairs a React/Three.js Studio frontend with a FastAPI backend API and an asynchronous GPU worker.
+Nexorra is a 3D asset generation studio and pipeline that turns prompts and reference images into 3D meshes. It pairs a React/Three.js Studio (`frontend/`) with a FastAPI backend (`backend/`) and an asynchronous GPU worker (`worker/`).
 
 ## Architecture
 
 ```
-┌─────────────────────────┐
-│   frontend/ (Studio)    │  React, TanStack Start, Vite, Three.js
-└───────────┬─────────────┘
-            │ HTTP / REST
-            ▼
-┌─────────────────────────┐
-│   backend/ (API)        │  FastAPI, MongoDB, local/object storage
-└───────────┬─────────────┘
-            │ Polls jobs & uploads outputs
-            ▼
-┌─────────────────────────┐
-│   worker/ (GPU Worker)  │  nexorra_worker.py (TripoSR) / mock_worker.py
-└─────────────────────────┘
+Studio (frontend/) ──► API (backend/) ──► MongoDB ◄── Colab worker (worker/)
+                              ▲                            │
+                              └──────── API tunnel ────────┘
 ```
 
 > **Deployment note:** When deploying the frontend to Vercel, set the **Root Directory** to `frontend`.
 
-## Setup
+## Environment Variables (`.env`)
 
-1. **Configure environment variables:**
-   ```sh
-   cp .env.example .env
-   ```
-   Fill in `MONGODB_URI`, `JWT_SECRET`, `WORKER_TOKEN`, `STORAGE_ROOT`, and `VITE_API_URL` in `.env`.
+Copy `.env.example` to `.env` at the repo root (`.env` is gitignored and never committed):
 
-2. **Install and run the backend:**
-   ```sh
-   cd backend
-   pip install -r requirements-dev.txt
-   uvicorn app.main:app --reload
-   ```
-   Or from the repo root: `npm run dev:backend`
+| Variable | Description | Example |
+| :--- | :--- | :--- |
+| `MONGODB_URI` | Local MongoDB URI (Compass) | `mongodb://127.0.0.1:27017/nexorra` |
+| `MONGODB_ATLAS_URI` | MongoDB Atlas URI for Colab | `mongodb+srv://USER:PASS@CLUSTER/nexorra?retryWrites=true&w=majority` |
+| `DB_MODE` | Database mode (`local` or `atlas`) | `local` |
+| `JWT_SECRET` | Auth signing secret (32+ chars) | `<random 48+ chars>` |
+| `WORKER_TOKEN` | Shared worker secret (32+ chars) | `<random 48+ chars>` |
+| `STORAGE_ROOT` | Backend storage directory | `backend/storage` |
+| `CORS_ORIGINS` | Allowed frontend origins | `http://localhost:8080` |
+| `VITE_API_URL` | Backend URL for Vite Studio | `http://localhost:8000` |
+| `PUBLIC_BACKEND_URL` | Tunnel URL for Colab worker (optional) | `https://your-tunnel.trycloudflare.com` |
 
-3. **Install and run the frontend:**
+## Running Locally (MongoDB Compass + Mock Worker)
+
+1. **Install dependencies:**
    ```sh
+   npm install
    npm --prefix frontend install
-   npm run dev:frontend
+   cd backend && pip install -r requirements-dev.txt
+   ```
+2. **Start MongoDB locally** (open MongoDB Compass at `mongodb://127.0.0.1:27017/nexorra`; the `nexorra` database appears after the first write).
+3. **Start the Studio & API together:**
+   ```sh
+   npm run dev
+   ```
+   - Studio: `http://localhost:8080`
+   - FastAPI backend: `http://localhost:8000`
+4. **Start the local mock worker** (in another terminal):
+   ```sh
+   npm run dev:worker
    ```
 
-4. **Run the worker (mock or GPU):**
-   - Local mock worker:
-     ```sh
-     npm run dev:worker
-     ```
-   - GPU worker: run `worker/nexorra_worker.py` or use `worker/colab_worker.ipynb` on a Colab T4.
+## Running with Colab (MongoDB Atlas + Tunnel)
 
-## Project Status
+1. Set `DB_MODE=atlas` and `MONGODB_ATLAS_URI` in `.env`.
+2. Start a tunnel for backend port `8000` (e.g. `cloudflared tunnel --url http://localhost:8000` or `ngrok http 8000`) and set `PUBLIC_BACKEND_URL` in `.env`.
+3. Open `worker/colab_worker.ipynb` in Google Colab (T4 GPU) and enter `MONGODB_ATLAS_URI`, `BACKEND_URL` (the tunnel URL), and `WORKER_TOKEN`.
+4. Run `npm run dev` locally and submit a job from the Studio.
 
-- **Working now:** Studio UI, project/job creation, FastAPI job queue and asset endpoints, mock worker end-to-end loop, and Colab GPU worker notebook.
-- **Partial:** Studio mesh preview currently renders a placeholder estimate while waiting on full-pipeline GPU outputs.
-- **Planned:** Production object storage integration, expanded mesh post-processing, and stricter startup secret validation.
+## Known Limits
+
+- The Studio's in-browser mesh is a placeholder estimate (`Preview (not reconstructed)`) when the backend/worker is offline.
+- Real 3D reconstruction (`TripoSR` / `rembg` / `OpenCLIP`) requires a GPU worker (e.g., Colab T4).
+- Pre-existing TypeScript typecheck errors remain in four frontend route files (`dashboard.tsx`, `history.tsx`, `model.tsx`, and `new.tsx`).
 
 ## Tests
-
-Run all frontend and backend tests from the repo root:
 
 ```sh
 npm test
 ```
 
-Or run them individually:
-
+Or run individually:
 ```sh
 npm --prefix frontend test
-npm --prefix frontend run typecheck
-pytest backend/tests -q
+cd backend && python -m pytest tests -q
 ```
+*(Note: `test_gpu_integration` is skipped unless `NEXORRA_GPU=1`.)*
