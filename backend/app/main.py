@@ -113,6 +113,11 @@ def create_app(db=None, storage=None) -> FastAPI:
     app.include_router(projects.router)
     app.include_router(assets.router)
     app.include_router(internal.router)
+
+    @app.get("/health")
+    def health():
+        return {"ok": True, "db_mode": os.environ.get("DB_MODE", "local").strip().lower()}
+
     return app
 
 
