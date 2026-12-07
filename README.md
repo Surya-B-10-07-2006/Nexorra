@@ -6,35 +6,44 @@ Nexorra is a 3D asset generation studio and pipeline that turns prompts and refe
 
 ```
 Studio (frontend/) ──► API (backend/) ──► Supabase Postgres ◄── Colab worker (worker/)
-                              ▲                  │                        │
-                              │          Supabase Storage                 │
-                              └──────────────── API tunnel ───────────────┘
+        │                     ▲                  │                        │
+        └── Supabase Auth ────┘          Supabase Storage                 │
+                                         ▲                                │
+                                         └────────── API tunnel ──────────┘
 ```
 
 > **Deployment note:** When deploying the frontend to Vercel, set the **Root Directory** to `frontend`.
 
 ## Environment Variables (`.env`)
 
-Copy `.env.example` to `.env` at the repo root (`.env` is gitignored and never committed):
+Copy `.env.example` to `.env` at the repo root (`.env` is gitignored and never committed). Never put `SUPABASE_SERVICE_ROLE_KEY` in frontend code or `VITE_*` variables:
 
 | Variable | Description | Example |
 | :--- | :--- | :--- |
 | `DATABASE_URL` | Supabase Session or Transaction pooler URL | `postgresql://postgres.REF:PASS@aws-0-REGION.pooler.supabase.com:6543/postgres` |
-| `SUPABASE_URL` | Supabase project URL | `https://PROJECT_REF.supabase.co` |
-| `SUPABASE_SERVICE_ROLE_KEY` | Backend-only service role key (required when `STORAGE_BACKEND=supabase`) | `<service-role-key>` |
+| `SUPABASE_URL` | Supabase project URL (backend) | `https://PROJECT_REF.supabase.co` |
+| `SUPABASE_PUBLISHABLE_KEY` | Supabase publishable/anon key (backend fallback auth check) | `sb_publishable_...` |
+| `SUPABASE_SERVICE_ROLE_KEY` | Backend/worker-only service role key (storage & RLS bypass) | `<service-role-key>` |
+| `VITE_SUPABASE_URL` | Supabase project URL (frontend) | `https://PROJECT_REF.supabase.co` |
+| `VITE_SUPABASE_PUBLISHABLE_KEY` | Supabase publishable/anon key (frontend) | `sb_publishable_...` |
 | `STORAGE_BACKEND` | Storage backend (`local` or `supabase`) | `local` |
-| `JWT_SECRET` | Auth signing secret (32+ chars) | `<random 48+ chars>` |
 | `WORKER_TOKEN` | Shared worker secret (32+ chars) | `<random 48+ chars>` |
 | `STORAGE_ROOT` | Local fallback storage directory | `backend/storage` |
 | `CORS_ORIGINS` | Allowed frontend origins | `http://localhost:8080` |
 | `VITE_API_URL` | Backend URL for Vite Studio | `http://localhost:8000` |
 | `PUBLIC_BACKEND_URL` | Tunnel URL for Colab worker (optional) | `https://your-tunnel.trycloudflare.com` |
 
-## Supabase Setup
+## Supabase Setup (Database, Storage & Auth)
 
-1. **Apply the Postgres schema** (`backend/migrations/0001_init.sql`) in the Supabase SQL Editor or via `psql "$DATABASE_URL" -f backend/migrations/0001_init.sql`.
+1. **Apply the Postgres migrations** in the Supabase SQL Editor (in order):
+   - `backend/migrations/0001_init.sql`
+   - `backend/migrations/0002_supabase_auth.sql` (creates `public.profiles`, the `auth.users` signup trigger, and enables Row Level Security)
 2. **Use the pooler connection string** (Session or Transaction pooler) for `DATABASE_URL` in `.env` — the direct connection can be IPv6-only on some plans and may fail on mobile networks.
-3. **Create private storage buckets** (`photos` and `outputs`) if using `STORAGE_BACKEND=supabase`:
+3. **Configure Supabase Auth** in the Supabase dashboard:
+   - **Authentication → Providers → Email**: enable Email.
+   - **Authentication → Sign In / Providers → Email**: turn **off** *Confirm email* for local development (turn it **on** before deployment). When enabled, `signUp` sends a confirmation link and the user must confirm their email before `signInWithPassword` issues a session.
+   - **Authentication → URL Configuration**: set **Site URL** to `http://localhost:8080` and add `http://localhost:8080` (plus your deployed URL later) to **Redirect URLs**.
+4. **Create private storage buckets** (`photos` and `outputs`) if using `STORAGE_BACKEND=supabase`:
    ```sh
    python backend/scripts/setup_storage_buckets.py
    ```
@@ -48,7 +57,7 @@ Copy `.env.example` to `.env` at the repo root (`.env` is gitignored and never c
    npm --prefix frontend install
    cd backend && pip install -r requirements-dev.txt
    ```
-2. **Configure `.env`** with `DATABASE_URL` (and `STORAGE_BACKEND=local` for offline disk storage or `supabase` with `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY`).
+2. **Configure `.env`** with `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`, and `WORKER_TOKEN`.
 3. **Start the Studio & API together:**
    ```sh
    npm run dev
