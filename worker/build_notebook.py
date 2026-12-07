@@ -58,8 +58,8 @@ def secret(name, prompt):
     os.environ[name] = value
     return value
 
-secret("MONGODB_URI", "MONGODB_URI: ")
-secret("BACKEND_URL", "BACKEND_URL (https://your-api): ")
+os.environ["MONGODB_URI"] = secret("MONGODB_ATLAS_URI", "MONGODB_ATLAS_URI (mongodb+srv://...): ")
+secret("BACKEND_URL", "BACKEND_URL (tunnel URL, e.g. https://...trycloudflare.com): ")
 secret("WORKER_TOKEN", "WORKER_TOKEN: ")
 os.environ["WORKER_ID"] = "colab-t4"
 os.environ["NEXORRA_PIPELINE"] = "gpu"
