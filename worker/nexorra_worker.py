@@ -245,7 +245,7 @@ def poll_forever(db, worker_id: str, backend: str, token: str, pipeline: str = "
             def upload(name: str, data: bytes, asset_id=job["asset_id"]):
                 _http_upload(backend, token, asset_id, name, data)
 
-            run_job(db, job, image, upload, Path("/tmp") / "nexorra" / str(job["_id"]), pipeline=pipeline)
+            run_job(db, job, image, upload, Path(tempfile.gettempdir()) / "nexorra" / str(job["_id"]), pipeline=pipeline)
         except Exception as exc:
             if _oom(exc):
                 _empty_cache()
