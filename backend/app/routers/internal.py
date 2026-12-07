@@ -13,7 +13,9 @@ router = APIRouter(prefix="/api/internal")
 
 
 def require_worker(request: Request) -> None:
-    expected = os.environ.get("WORKER_TOKEN", "dev-worker-token")
+    expected = os.environ.get("WORKER_TOKEN", "")
+    if len(expected) < 32:
+        raise RuntimeError("WORKER_TOKEN must be set and at least 32 characters long")
     got = request.headers.get("x-worker-token")
     if not got or got != expected:
         raise APIError(401, "WORKER_UNAUTHORIZED", "Missing or invalid X-Worker-Token.")

@@ -19,8 +19,15 @@ def verify_password(password: str, hashed: str) -> bool:
         return False
 
 
+def _jwt_secret() -> str:
+    secret = os.environ.get("JWT_SECRET", "")
+    if len(secret) < 32:
+        raise RuntimeError("JWT_SECRET must be set and at least 32 characters long")
+    return secret
+
+
 def make_token(user_id: str) -> str:
-    secret = os.environ.get("JWT_SECRET", "nexorra-dev-secret")
+    secret = _jwt_secret()
     payload = {
         "sub": user_id,
         "exp": datetime.now(timezone.utc) + timedelta(days=7),
@@ -34,7 +41,7 @@ def user_id_from_request(request: Request, required: bool = True) -> str | None:
         if required:
             raise APIError(401, "AUTH_REQUIRED", "Sign in and send a Bearer token.")
         return None
-    secret = os.environ.get("JWT_SECRET", "nexorra-dev-secret")
+    secret = _jwt_secret()
     try:
         payload = jwt.decode(header[7:], secret, algorithms=["HS256"])
     except jwt.PyJWTError as exc:
