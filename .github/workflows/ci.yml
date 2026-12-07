@@ -5,6 +5,20 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: nexorra
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -16,7 +30,8 @@ jobs:
       - run: npm --prefix frontend install
       - run: npm --prefix frontend test
       - run: npm --prefix frontend run typecheck
-      - run: pip install -r backend/requirements.txt bcrypt PyJWT
+      - run: pip install -r backend/requirements-dev.txt
       - run: python3 -m pytest backend/tests -q
         env:
           NEXORRA_GPU: "0"
+          TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/nexorra
