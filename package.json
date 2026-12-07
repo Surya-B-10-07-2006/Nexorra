@@ -2,11 +2,15 @@
   "name": "nexorra",
   "private": true,
   "scripts": {
+    "dev": "concurrently -n frontend,backend -c cyan,green \"npm --prefix frontend run dev\" \"uvicorn app.main:app --app-dir backend --port 8000 --reload\"",
     "dev:frontend": "npm --prefix frontend run dev",
-    "dev:backend": "cd backend && uvicorn app.main:app --reload",
+    "dev:backend": "uvicorn app.main:app --app-dir backend --port 8000 --reload",
     "dev:worker": "python worker/mock_worker.py",
     "build": "npm --prefix frontend run build",
     "typecheck": "npm --prefix frontend run typecheck",
-    "test": "npm --prefix frontend test && pytest backend/tests -q"
+    "test": "npm --prefix frontend test && python -m pytest backend/tests -q"
+  },
+  "dependencies": {
+    "concurrently": "^9.1.2"
   }
 }

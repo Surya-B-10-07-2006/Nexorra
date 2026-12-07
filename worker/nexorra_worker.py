@@ -8,6 +8,7 @@ from __future__ import annotations
 import io
 import os
 import struct
+import tempfile
 import threading
 import time
 import traceback
@@ -25,7 +26,7 @@ def checkpoint_root(job_id) -> Path:
     if not base and os.path.isdir("/content/drive/MyDrive"):
         base = "/content/drive/MyDrive/nexorra-checkpoints"
     if not base:
-        return Path("/tmp/nexorra-checkpoints") / str(job_id)
+        return Path(tempfile.gettempdir()) / "nexorra-checkpoints" / str(job_id)
     return Path(base) / str(job_id)
 
 
