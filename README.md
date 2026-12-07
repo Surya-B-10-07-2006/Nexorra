@@ -57,6 +57,9 @@ Copy `.env.example` to `.env` at the repo root (`.env` is gitignored and never c
 
 ## Known Limits
 
+- Outputs are stored on the laptop disk (`STORAGE_ROOT`). A deployed version will need object storage.
+- The Colab worker depends on the tunnel (`PUBLIC_BACKEND_URL`). If the tunnel URL changes, update `BACKEND_URL` in Colab.
+- MongoDB Atlas access is limited to the IPs in the Atlas IP access list (phone hotspot IPs can change).
 - The Studio's in-browser mesh is a placeholder estimate (`Preview (not reconstructed)`) when the backend/worker is offline.
 - Real 3D reconstruction (`TripoSR` / `rembg` / `OpenCLIP`) requires a GPU worker (e.g., Colab T4).
 - Pre-existing TypeScript typecheck errors remain in four frontend route files (`dashboard.tsx`, `history.tsx`, `model.tsx`, and `new.tsx`).
