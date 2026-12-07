@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.db import create_pool, select_database_url
 from app.errors import APIError, api_error_handler
 from app.routers import assets, auth_routes, internal, projects
-from app.services.storage import LocalStorage
+from app.services.storage import select_storage
 
 log = logging.getLogger("nexorra")
 
@@ -82,7 +82,7 @@ def create_app(db=None, storage=None) -> FastAPI:
     )
     app.add_exception_handler(APIError, api_error_handler)
     app.state.db = db
-    app.state.storage = storage or LocalStorage(os.environ.get("STORAGE_ROOT", "storage"))
+    app.state.storage = storage or select_storage()
     app.state.generate_buckets = {}
 
     @app.middleware("http")
