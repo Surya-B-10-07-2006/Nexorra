@@ -1,6 +1,6 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { lazy, Suspense, useEffect, useState } from "react";
-import { apiBaseUrl, apiFetch, apiToken, lastGpu } from "@/lib/api";
+import { apiBaseUrl, apiFetch, apiToken, downloadServerExport, lastGpu } from "@/lib/api";
 import {
   currentUser,
   downloadText,
@@ -35,6 +35,7 @@ function ModelPage() {
   const [overlay, setOverlay] = useState(false);
   const [material, setMaterial] = useState<Material | null>(null);
   const [glbData, setGlbData] = useState<ArrayBuffer | null>(null);
+  const [confidenceValid, setConfidenceValid] = useState<boolean>(false);
   const [jobStatus, setJobStatus] = useState<string>("");
   const [jobError, setJobError] = useState<string>("");
   const mat = material ?? version?.material ?? { tint: "#d6d3d1", roughness: 0.55, metalness: 0.08 };
@@ -55,8 +56,19 @@ function ModelPage() {
       const response = await fetch(`${apiBaseUrl()}/assets/${activeAssetId}/model`, { headers });
       if (!response.ok) throw new Error(`Server GLB not ready (${response.status}).`);
       const buf = await response.arrayBuffer();
+      let hasConfidence = false;
+      try {
+        const confRes = await fetch(`${apiBaseUrl()}/assets/${activeAssetId}/confidence`, { headers });
+        if (confRes.ok) {
+          const confBuf = await confRes.arrayBuffer();
+          hasConfidence = confBuf.byteLength > 0 && confBuf.byteLength % 4 === 0;
+        }
+      } catch {
+        hasConfidence = false;
+      }
       if (!cancelled) {
         setGlbData(buf);
+        setConfidenceValid(hasConfidence);
         setJobStatus("Reconstructed GLB loaded");
       }
     }
@@ -87,7 +99,7 @@ function ModelPage() {
             return;
           }
           if (view.status === "failed") {
-            setJobError(view.error || "Worker job failed.");
+            setJobError(`Failed at stage "${view.stage}": ${view.error || "Worker job failed."}`);
             return;
           }
         } catch (e) {
@@ -143,12 +155,36 @@ function ModelPage() {
             <p className="mt-1 text-sm text-muted">Asset {activeAssetId}</p>
             {jobStatus ? <p className="mt-2 text-sm text-primary">{jobStatus}</p> : null}
             {jobError ? <p className="mt-2 text-sm text-danger">{jobError}</p> : null}
-            <button
-              className="btn btn-primary mt-4 w-full"
-              onClick={() => void downloadServerGlb().catch((e) => alert(e instanceof Error ? e.message : "No server GLB"))}
-            >
-              Download GLB
-            </button>
+            {glbData ? (
+              confidenceValid ? (
+                <label className="mt-3 flex items-center gap-2 text-sm text-fg">
+                  <input type="checkbox" checked={overlay} onChange={(e) => setOverlay(e.target.checked)} />
+                  Confidence overlay (valid)
+                </label>
+              ) : (
+                <p className="mt-3 text-xs text-muted">Confidence data unavailable for this model.</p>
+              )
+            ) : null}
+            <div className="mt-4 flex flex-wrap gap-2">
+              <button
+                className="btn btn-primary"
+                onClick={() => void downloadServerExport(activeAssetId, "model.glb").catch((e) => alert(e instanceof Error ? e.message : "No server GLB"))}
+              >
+                Export GLB
+              </button>
+              <button
+                className="btn btn-ghost"
+                onClick={() => void downloadServerExport(activeAssetId, "model.obj").catch((e) => alert(e instanceof Error ? e.message : "No server OBJ"))}
+              >
+                Export OBJ
+              </button>
+              <button
+                className="btn btn-ghost"
+                onClick={() => void downloadServerExport(activeAssetId, "model.stl").catch((e) => alert(e instanceof Error ? e.message : "No server STL"))}
+              >
+                Export STL
+              </button>
+            </div>
           </aside>
         </div>
       ) : (

@@ -74,3 +74,19 @@ export function lastGpu(): { assetId: string; jobId: string } | null {
     return null;
   }
 }
+
+export async function downloadServerExport(assetId: string, filename: "model.glb" | "model.obj" | "model.stl") {
+  const headers = new Headers();
+  const token = apiToken();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  const path = filename === "model.glb" ? `/assets/${assetId}/model` : `/assets/${assetId}/export/${filename}`;
+  const response = await fetch(`${API}${path}`, { headers });
+  if (!response.ok) throw new Error(`${filename} is not ready (${response.status}).`);
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
