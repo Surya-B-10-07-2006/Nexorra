@@ -92,8 +92,11 @@ class SupabaseStorage(Storage):
                 headers={**self.headers, "Content-Type": "application/json"},
                 json={"id": bucket, "name": bucket, "public": False},
             )
-            if resp.status_code not in (200, 201, 409):
-                resp.raise_for_status()
+            if resp.status_code in (200, 201, 409):
+                continue
+            if resp.status_code == 400 and ("BucketAlreadyExists" in resp.text or "already exists" in resp.text.lower()):
+                continue
+            resp.raise_for_status()
 
     def put(self, key: str, data: bytes) -> str:
         bucket, obj_path = self._bucket_and_path(key)
