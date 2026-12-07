@@ -1,0 +1,38 @@
+{
+  "url": "http://127.0.0.1:8081/",
+  "viewports": {
+    "desktop": {
+      "width": 1280,
+      "height": 800,
+      "status": 200,
+      "title": "Nexorra",
+      "hasCanvas": false,
+      "bodyTextLen": 512,
+      "bodyTextHash": "84ef9dba0b1efe5a1e43e92c4239d63af58cf9651d07f21ba1ae8cdef247e9e6",
+      "bodyTextPrefix": "Nexorra Object photos, turned into a model you can turn. Drop on",
+      "horizontalOverflow": false,
+      "consoleErrors": [],
+      "pageErrors": [],
+      "screenshot": "/workspace/screenshots/app-builder-built.png"
+    },
+    "mobile": {
+      "width": 390,
+      "height": 844,
+      "status": 200,
+      "title": "Nexorra",
+      "hasCanvas": false,
+      "bodyTextLen": 512,
+      "bodyTextHash": "84ef9dba0b1efe5a1e43e92c4239d63af58cf9651d07f21ba1ae8cdef247e9e6",
+      "bodyTextPrefix": "Nexorra Object photos, turned into a model you can turn. Drop on",
+      "horizontalOverflow": false,
+      "consoleErrors": [],
+      "pageErrors": [],
+      "screenshot": "/workspace/screenshots/app-builder-built-mobile.png"
+    }
+  },
+  "brandWarnings": [],
+  "authWarnings": [],
+  "verdictFile": "/workspace/screenshots/app-builder-built.json",
+  "divergesFromBaseline": false,
+  "baselineReasons": []
+}

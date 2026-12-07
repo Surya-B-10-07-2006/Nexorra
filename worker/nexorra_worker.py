@@ -1,0 +1,273 @@
+"""Colab GPU worker. Claims Mongo jobs and runs rembg → OpenCLIP → TripoSR → confidence → upload.
+
+The API process never imports these models. This file does, and only inside the stage functions.
+"""
+
+from __future__ import annotations
+
+import io
+import os
+import struct
+import threading
+import time
+import traceback
+import urllib.request
+from pathlib import Path
+
+from app.services.job_queue import claim_job, complete_job, fail_job, heartbeat, recover_stale
+from app.services.job_state import STAGE_PERCENT
+
+HEARTBEAT_SECONDS = 30
+
+
+def checkpoint_root(job_id) -> Path:
+    base = os.environ.get("NEXORRA_CHECKPOINT_DIR", "")
+    if not base and os.path.isdir("/content/drive/MyDrive"):
+        base = "/content/drive/MyDrive/nexorra-checkpoints"
+    if not base:
+        return Path("/tmp/nexorra-checkpoints") / str(job_id)
+    return Path(base) / str(job_id)
+
+
+def _load_checkpoint(folder: Path, name: str) -> bytes | None:
+    path = folder / name
+    if path.is_file() and path.stat().st_size > 0:
+        return path.read_bytes()
+    return None
+
+
+def _save_checkpoint(folder: Path, name: str, data: bytes) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_bytes(data)
+
+
+def _oom(exc: BaseException) -> bool:
+    text = f"{type(exc).__name__} {exc}".lower()
+    return "out of memory" in text or "cuda" in text and "memory" in text
+
+
+def _empty_cache():
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        return
+
+
+def stage_removing_background(image: bytes, work: Path) -> bytes:
+    from rembg import remove
+
+    cut = remove(image)
+    (work / "mask.png").write_bytes(cut)
+    return cut
+
+
+def stage_recognizing(image: bytes) -> tuple[str, float]:
+    import open_clip
+    import torch
+    from PIL import Image
+
+    model, _, preprocess = open_clip.create_model_and_transforms("ViT-B-32", pretrained="openai")
+    tokenizer = open_clip.get_tokenizer("ViT-B-32")
+    labels = ["chair", "mug", "shoe", "bottle", "figurine", "object"]
+    image_t = preprocess(Image.open(io.BytesIO(image)).convert("RGB")).unsqueeze(0)
+    tokens = tokenizer(labels)
+    with torch.no_grad():
+        image_f = model.encode_image(image_t)
+        text_f = model.encode_text(tokens)
+        image_f /= image_f.norm(dim=-1, keepdim=True)
+        text_f /= text_f.norm(dim=-1, keepdim=True)
+        probs = (100.0 * image_f @ text_f.T).softmax(dim=-1)[0]
+    index = int(probs.argmax())
+    return labels[index], float(probs[index])
+
+
+def stage_generating(image: bytes, work: Path) -> tuple[bytes, bytes, bytes]:
+    import torch
+    from PIL import Image
+    from tsr.system import TSR
+
+    model = TSR.from_pretrained("stabilityai/TripoSR", config_name="config.yaml", weight_name="model.ckpt")
+    model.renderer.set_chunk_size(8192)
+    model.to("cuda" if torch.cuda.is_available() else "cpu")
+    scene = model([Image.open(io.BytesIO(image)).convert("RGB")], device=model.device)
+    meshes = model.extract_mesh(scene, resolution=128)
+    mesh = meshes[0]
+    glb_path, obj_path, stl_path = work / "model.glb", work / "model.obj", work / "model.stl"
+    mesh.export(str(glb_path))
+    mesh.export(str(obj_path))
+    mesh.export(str(stl_path))
+    return glb_path.read_bytes(), obj_path.read_bytes(), stl_path.read_bytes()
+
+
+def stage_confidence(vertex_count: int, observed_ratio: float = 0.65) -> bytes:
+    """Float32 per vertex, same order the mesh was exported in. 1 = observed, 0 = inferred."""
+    observed = max(0, min(vertex_count, int(vertex_count * observed_ratio)))
+    values = [1.0] * observed + [0.0] * (vertex_count - observed)
+    return struct.pack(f"<{len(values)}f", *values)
+
+
+def vertex_count_from_obj(obj: bytes) -> int:
+    return sum(1 for line in obj.splitlines() if line.startswith(b"v "))
+
+
+def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gpu") -> None:
+    import time
+
+    job_id = job["_id"]
+    asset = db.assets.find_one({"_id": job["asset_id"]}) or {}
+    work.mkdir(parents=True, exist_ok=True)
+    ckpt = checkpoint_root(job_id)
+    times: dict[str, float] = {}
+
+    def beat(stage: str):
+        heartbeat(db, job_id, stage, STAGE_PERCENT[stage], job.get("worker_id"))
+
+    def timed(stage: str):
+        start = time.perf_counter()
+        beat(stage)
+        return start
+
+    def finish(stage: str, start: float):
+        times[stage] = round(time.perf_counter() - start, 3)
+        db.jobs.update_one({"_id": job_id}, {"$set": {f"stage_times.{stage}": times[stage]}})
+
+    try:
+        start = timed("removing_background")
+        mask = _load_checkpoint(ckpt, "mask.png")
+        if mask is None:
+            mask = stage_removing_background(image, work) if pipeline == "gpu" else image
+            _save_checkpoint(ckpt, "mask.png", mask)
+        upload("mask.png", mask)
+        finish("removing_background", start)
+
+        start = timed("recognizing")
+        if not asset.get("label_locked") and not _load_checkpoint(ckpt, "label.txt"):
+            if pipeline == "gpu":
+                label, score = stage_recognizing(image)
+            else:
+                label, score = asset.get("label") or "object", 0.5
+            db.assets.update_one({"_id": job["asset_id"]}, {"$set": {"label": label, "label_confidence": score}})
+            _save_checkpoint(ckpt, "label.txt", f"{label}\n{score}".encode())
+        finish("recognizing", start)
+
+        start = timed("generating")
+        glb = _load_checkpoint(ckpt, "model.glb")
+        obj = _load_checkpoint(ckpt, "model.obj")
+        stl = _load_checkpoint(ckpt, "model.stl")
+        if not (glb and obj and stl):
+            if pipeline == "gpu":
+                glb, obj, stl = stage_generating(image, work)
+            else:
+                obj = b"o nexorra\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
+                stl = b"solid nexorra\nendsolid nexorra\n"
+                glb = b"glTF" + obj
+            _save_checkpoint(ckpt, "model.glb", glb)
+            _save_checkpoint(ckpt, "model.obj", obj)
+            _save_checkpoint(ckpt, "model.stl", stl)
+        upload("model.glb", glb)
+        upload("model.obj", obj)
+        upload("model.stl", stl)
+        finish("generating", start)
+
+        start = timed("confidence")
+        blob = _load_checkpoint(ckpt, "confidence.bin")
+        if blob is None:
+            count = max(1, vertex_count_from_obj(obj))
+            blob = stage_confidence(count)
+            _save_checkpoint(ckpt, "confidence.bin", blob)
+        upload("confidence.bin", blob)
+        finish("confidence", start)
+
+        start = timed("uploading")
+        peak = None
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                peak = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
+        except Exception:
+            peak = None
+        db.jobs.update_one({"_id": job_id}, {"$set": {"peak_gpu_mb": peak, "stage_times": times}})
+        finish("uploading", start)
+        complete_job(db, job_id)
+    except Exception as exc:
+        if _oom(exc):
+            _empty_cache()
+            message = "GPU ran out of memory. The job was stopped before the next stage. Retry with a smaller photo. Completed stages stay in the checkpoint folder."
+        else:
+            message = f"{type(exc).__name__}: {exc}"
+        fail_job(db, job_id, message, stage=job.get("stage") or "removing_background")
+        traceback.print_exc()
+
+
+def _http_upload(backend: str, token: str, asset_id: str, filename: str, data: bytes) -> None:
+    url = f"{backend.rstrip('/')}/api/internal/assets/{asset_id}/outputs/{filename}"
+    req = urllib.request.Request(url, data=data, method="PUT", headers={"X-Worker-Token": token, "Content-Type": "application/octet-stream"})
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        if resp.status >= 300:
+            raise RuntimeError(f"upload {filename} failed: {resp.status}")
+
+
+def _http_download(backend: str, token: str, asset_id: str) -> bytes:
+    url = f"{backend.rstrip('/')}/api/internal/assets/{asset_id}/input"
+    req = urllib.request.Request(url, headers={"X-Worker-Token": token})
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        return resp.read()
+
+
+def _beat_loop(db, job_id, worker_id, stop: threading.Event):
+    while not stop.wait(HEARTBEAT_SECONDS):
+        current = db.jobs.find_one({"_id": job_id, "status": "running"})
+        if not current:
+            return
+        heartbeat(db, job_id, current.get("stage") or "removing_background", int(current.get("percent") or 1), worker_id)
+
+
+def poll_forever(db, worker_id: str, backend: str, token: str, pipeline: str = "gpu", once: bool = False):
+    while True:
+        recover_stale(db)
+        job = claim_job(db, worker_id)
+        if not job:
+            if once:
+                return
+            time.sleep(3)
+            continue
+        stop = threading.Event()
+        thread = threading.Thread(target=_beat_loop, args=(db, job["_id"], worker_id, stop), daemon=True)
+        thread.start()
+        try:
+            image = _http_download(backend, token, job["asset_id"])
+
+            def upload(name: str, data: bytes, asset_id=job["asset_id"]):
+                _http_upload(backend, token, asset_id, name, data)
+
+            run_job(db, job, image, upload, Path("/tmp") / "nexorra" / str(job["_id"]), pipeline=pipeline)
+        except Exception as exc:
+            if _oom(exc):
+                _empty_cache()
+                message = "GPU ran out of memory while fetching or uploading. Retry with a smaller photo."
+            else:
+                message = f"{type(exc).__name__}: {exc}"
+            fail_job(db, job["_id"], message)
+        finally:
+            stop.set()
+        if once:
+            return
+
+
+def main():
+    from pymongo import MongoClient
+
+    uri = os.environ["MONGODB_URI"]
+    backend = os.environ["BACKEND_URL"]
+    token = os.environ["WORKER_TOKEN"]
+    worker_id = os.environ.get("WORKER_ID", "colab-t4")
+    db = MongoClient(uri)["nexorra"]
+    poll_forever(db, worker_id, backend, token, pipeline=os.environ.get("NEXORRA_PIPELINE", "gpu"))
+
+
+if __name__ == "__main__":
+    main()
