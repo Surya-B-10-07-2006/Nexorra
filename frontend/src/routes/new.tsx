@@ -70,7 +70,7 @@ function NewPage() {
     if (!project) return;
     setGpuNote("");
     if (!apiToken()) {
-      setGpuNote("The API is not signed in. Running the in-browser estimate instead.");
+      setGpuNote("Backend not signed in — running Preview (not reconstructed) in browser.");
       try {
         enqueueJob(project.id);
       } catch (e) {
@@ -103,24 +103,15 @@ function NewPage() {
       }
       const queued = (await apiFetch(`/assets/${assetId}/generate`, { method: "POST" })) as { job_id: string };
       rememberGpu(assetId, queued.job_id);
-      setGpuNote(`GPU job ${queued.job_id} queued.`);
-      for (let i = 0; i < 40; i++) {
-        await new Promise((r) => setTimeout(r, 3000));
-        const view = (await apiFetch(`/jobs/${queued.job_id}`)) as {
-          status: string;
-          stage: string;
-          percent: number;
-          error?: string;
-        };
-        setGpuNote(`${view.stage} · ${view.percent}% · ${view.status}`);
-        if (view.status === "done") {
-          window.location.assign(`/model?asset=${assetId}`);
-          return;
-        }
-        if (view.status === "failed") throw new Error(view.error || "GPU job failed.");
-      }
+      window.location.assign(`/model?asset=${assetId}&job=${queued.job_id}`);
     } catch (e) {
-      setGpuNote(e instanceof Error ? `${e.message} Use the in-browser estimate if the API is offline.` : "GPU unavailable.");
+      const msg = e instanceof Error ? e.message : "Backend unreachable";
+      setGpuNote(`${msg} — falling back to Preview (not reconstructed).`);
+      try {
+        enqueueJob(project.id);
+      } catch (fallbackErr) {
+        setError(fallbackErr instanceof Error ? fallbackErr.message : "Could not start.");
+      }
     }
   }
 
@@ -203,7 +194,7 @@ function NewPage() {
           {job ? (
             <div className="glass p-4">
               <p className="text-fg">
-                Browser estimate · {job.stage} · {job.percent}%
+                Preview (not reconstructed) · {job.stage} · {job.percent}%
               </p>
               <div className="mt-2 h-2 overflow-hidden rounded-full bg-bg">
                 <div className="h-full bg-primary" style={{ width: `${job.percent}%` }} />

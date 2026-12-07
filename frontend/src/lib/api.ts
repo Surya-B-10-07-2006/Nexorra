@@ -1,4 +1,8 @@
-const API = "/pipeline";
+const API = (import.meta.env.VITE_API_URL || "/pipeline").replace(/\/$/, "");
+
+export function apiBaseUrl(): string {
+  return API;
+}
 
 export function apiToken(): string | null {
   if (typeof localStorage === "undefined") return null;

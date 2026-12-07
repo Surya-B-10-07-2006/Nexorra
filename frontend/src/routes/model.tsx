@@ -1,6 +1,6 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { lazy, Suspense, useState } from "react";
-import { apiToken, lastGpu } from "@/lib/api";
+import { lazy, Suspense, useEffect, useState } from "react";
+import { apiBaseUrl, apiFetch, apiToken, lastGpu } from "@/lib/api";
 import {
   currentUser,
   downloadText,
@@ -20,12 +20,13 @@ export const Route = createFileRoute("/model")({
   validateSearch: (s: Record<string, unknown>) => ({
     version: typeof s.version === "string" ? s.version : "",
     asset: typeof s.asset === "string" ? s.asset : "",
+    job: typeof s.job === "string" ? s.job : "",
   }),
   component: ModelPage,
 });
 
 function ModelPage() {
-  const { version: versionId, asset: assetFromSearch } = Route.useSearch();
+  const { version: versionId, asset: assetFromSearch, job: jobFromSearch } = Route.useSearch();
   const ready = useReady();
   useStudio();
   const version = ready ? getVersion(versionId) : null;
@@ -33,18 +34,83 @@ function ModelPage() {
   const [ghost, setGhost] = useState(0.45);
   const [overlay, setOverlay] = useState(false);
   const [material, setMaterial] = useState<Material | null>(null);
+  const [glbData, setGlbData] = useState<ArrayBuffer | null>(null);
+  const [jobStatus, setJobStatus] = useState<string>("");
+  const [jobError, setJobError] = useState<string>("");
   const mat = material ?? version?.material ?? { tint: "#d6d3d1", roughness: 0.55, metalness: 0.08 };
   const format: ExportFormat = user?.exportFormat ?? "glb";
   const checks = exportCheck(format, user?.units ?? "cm");
   const siblings = version ? projectVersions(version.projectId) : [];
 
+  const activeAssetId = assetFromSearch || (!version ? lastGpu()?.assetId ?? "" : "");
+
+  useEffect(() => {
+    if (!activeAssetId) return;
+    let cancelled = false;
+
+    async function loadGlb() {
+      const headers = new Headers();
+      const token = apiToken();
+      if (token) headers.set("Authorization", `Bearer ${token}`);
+      const response = await fetch(`${apiBaseUrl()}/assets/${activeAssetId}/model`, { headers });
+      if (!response.ok) throw new Error(`Server GLB not ready (${response.status}).`);
+      const buf = await response.arrayBuffer();
+      if (!cancelled) {
+        setGlbData(buf);
+        setJobStatus("Reconstructed GLB loaded");
+      }
+    }
+
+    async function pollAndLoad() {
+      setJobError("");
+      if (!jobFromSearch) {
+        try {
+          await loadGlb();
+        } catch (e) {
+          if (!cancelled) setJobError(e instanceof Error ? e.message : "Could not load GLB.");
+        }
+        return;
+      }
+
+      for (let i = 0; i < 60 && !cancelled; i++) {
+        try {
+          const view = (await apiFetch(`/jobs/${jobFromSearch}`)) as {
+            status: string;
+            stage: string;
+            percent: number;
+            error?: string;
+          };
+          if (cancelled) return;
+          setJobStatus(`${view.stage} · ${view.percent}% · ${view.status}`);
+          if (view.status === "done") {
+            await loadGlb();
+            return;
+          }
+          if (view.status === "failed") {
+            setJobError(view.error || "Worker job failed.");
+            return;
+          }
+        } catch (e) {
+          if (!cancelled) setJobError(e instanceof Error ? e.message : "Could not poll job.");
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+    }
+
+    void pollAndLoad();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeAssetId, jobFromSearch]);
+
   async function downloadServerGlb() {
-    const assetId = assetFromSearch || lastGpu()?.assetId;
+    const assetId = activeAssetId || lastGpu()?.assetId;
     if (!assetId) return;
     const headers = new Headers();
     const token = apiToken();
     if (token) headers.set("Authorization", `Bearer ${token}`);
-    const response = await fetch(`/pipeline/assets/${assetId}/model`, { headers });
+    const response = await fetch(`${apiBaseUrl()}/assets/${assetId}/model`, { headers });
     if (!response.ok) throw new Error("Server GLB is not ready.");
     const blob = await response.blob();
     const url = URL.createObjectURL(blob);
@@ -57,27 +123,47 @@ function ModelPage() {
 
   return (
     <Shell>
-      {!version && !assetFromSearch ? (
+      {!version && !activeAssetId ? (
         <p className="text-muted">That version is not available.</p>
       ) : !version ? (
-        <div className="glass max-w-lg p-6">
-          <h1 className="text-2xl text-fg">GPU model</h1>
-          <p className="mt-2 text-sm text-muted">This page has a server asset id but no in-browser estimate. Download the worker GLB.</p>
-          <button className="btn btn-primary mt-4" onClick={() => void downloadServerGlb().catch((e) => alert(e instanceof Error ? e.message : "No server GLB"))}>
-            GLB from GPU
-          </button>
+        <div className="grid gap-4 lg:grid-cols-[1fr_320px]">
+          <div className="glass h-[70vh] min-h-80 overflow-hidden">
+            {glbData ? (
+              <Suspense fallback={<div className="skel h-full w-full" />}>
+                <ModelViewer glbData={glbData} material={mat} ghost={ghost} confidenceOverlay={overlay} />
+              </Suspense>
+            ) : (
+              <div className="flex h-full items-center justify-center p-6 text-center text-muted">
+                {jobError ? <span className="text-danger">{jobError}</span> : jobStatus || "Waiting for worker output…"}
+              </div>
+            )}
+          </div>
+          <aside className="glass h-fit p-4">
+            <h1 className="text-2xl text-fg">Reconstructed model</h1>
+            <p className="mt-1 text-sm text-muted">Asset {activeAssetId}</p>
+            {jobStatus ? <p className="mt-2 text-sm text-primary">{jobStatus}</p> : null}
+            {jobError ? <p className="mt-2 text-sm text-danger">{jobError}</p> : null}
+            <button
+              className="btn btn-primary mt-4 w-full"
+              onClick={() => void downloadServerGlb().catch((e) => alert(e instanceof Error ? e.message : "No server GLB"))}
+            >
+              Download GLB
+            </button>
+          </aside>
         </div>
       ) : (
         <div className="grid gap-4 lg:grid-cols-[1fr_320px]">
           <div className="glass h-[70vh] min-h-80 overflow-hidden">
             <Suspense fallback={<div className="skel h-full w-full" />}>
-              <ModelViewer mesh={version.mesh} material={mat} ghost={ghost} confidenceOverlay={overlay} />
+              <ModelViewer mesh={version.mesh} glbData={glbData} material={mat} ghost={ghost} confidenceOverlay={overlay} />
             </Suspense>
           </div>
           <aside className="grid gap-4">
             <div className="glass p-4">
               <h1 className="text-2xl text-fg">{version.label}</h1>
-              <p className="mt-1 text-sm text-muted">{version.note} Ghost surfaces are estimates, not measurements.</p>
+              <p className="mt-1 text-sm text-muted">
+                {glbData ? "Reconstructed GLB loaded." : "Preview (not reconstructed). Ghost surfaces are estimates, not measurements."}
+              </p>
               <label className="mt-4 block text-sm text-muted">
                 Ghost reveal {ghost.toFixed(2)}
                 <input
