@@ -1,19 +1,26 @@
-import secrets
-import sys
+from datetime import timedelta
 import struct
+import sys
 import zlib
 from pathlib import Path
 
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
+import httpx
 from psycopg.types.json import Jsonb
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "worker")]
 
+from conftest import make_supabase_token
 from app.main import create_app
+from app.services import auth as auth_svc
 from app.services.meshops import export_checks, parse_obj
 from app.services.storage import LocalStorage
+
+USER_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+USER_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 
 
 def png(w: int, h: int) -> bytes:
@@ -31,34 +38,82 @@ def client(tmp_path, pg_pool):
     return TestClient(app), pg_pool
 
 
-@pytest.fixture
-def test_password():
-    return secrets.token_urlsafe(16)
+def test_supabase_token_validation_cases(client):
+    http, _ = client
+
+    # Missing token -> 401
+    assert http.get("/projects").status_code == 401
+    assert http.get("/auth/me").status_code == 401
+
+    # Valid token -> 200
+    valid = make_supabase_token(USER_A, "ada@example.com")
+    me = http.get("/auth/me", headers={"Authorization": f"Bearer {valid}"})
+    assert me.status_code == 200
+    assert me.json()["id"] == USER_A
+    assert me.json()["email"] == "ada@example.com"
+
+    # Expired token -> 401
+    expired = make_supabase_token(USER_A, expires_delta=timedelta(minutes=-5))
+    assert http.get("/projects", headers={"Authorization": f"Bearer {expired}"}).status_code == 401
+
+    # Wrong audience -> 401
+    wrong_aud = make_supabase_token(USER_A, aud="anon")
+    assert http.get("/projects", headers={"Authorization": f"Bearer {wrong_aud}"}).status_code == 401
+
+    # Bad signature -> 401
+    other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    bad_sig = make_supabase_token(USER_A, private_key=other_key)
+    assert http.get("/projects", headers={"Authorization": f"Bearer {bad_sig}"}).status_code == 401
 
 
-def test_signup_project_upload_and_rate_limit(client, test_password):
+def test_supabase_user_endpoint_fallback(client, monkeypatch):
+    http, _ = client
+    auth_svc.clear_jwks_cache()
+    monkeypatch.setenv("SUPABASE_PUBLISHABLE_KEY", "sb_publishable_test")
+
+    def fake_get(url: str, headers=None, **kwargs):
+        req = httpx.Request("GET", url)
+        if url.endswith("/.well-known/jwks.json"):
+            raise httpx.ConnectError("jwks unreachable", request=req)
+        if url.endswith("/auth/v1/user") and headers and headers.get("Authorization") == "Bearer fallback-tok":
+            return httpx.Response(200, json={"id": USER_A, "email": "fb@example.com", "user_metadata": {"display_name": "FB"}}, request=req)
+        return httpx.Response(401, json={"error": "invalid"}, request=req)
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    res = http.get("/auth/me", headers={"Authorization": "Bearer fallback-tok"})
+    assert res.status_code == 200
+    assert res.json()["id"] == USER_A
+    assert res.json()["display_name"] == "FB"
+
+
+def test_project_upload_ownership_and_rate_limit(client):
     http, db = client
-    signup = http.post("/auth/signup", json={"name": "Ada", "email": "ada@example.com", "password": test_password})
-    assert signup.status_code == 200
-    token = signup.json()["token"]
-    headers = {"Authorization": f"Bearer {token}"}
-    project = http.post("/projects", json={"name": "Mug"}, headers=headers)
+    headers_a = {"Authorization": f"Bearer {make_supabase_token(USER_A, 'ada@example.com')}"}
+    headers_b = {"Authorization": f"Bearer {make_supabase_token(USER_B, 'bea@example.com')}"}
+
+    project = http.post("/projects", json={"name": "Mug"}, headers=headers_a)
     assert project.status_code == 200
     pid = project.json()["id"]
+
     files = [("files", ("a.png", png(512, 512), "image/png"))]
-    uploaded = http.post(f"/projects/{pid}/assets", files=files, headers=headers)
+    uploaded = http.post(f"/projects/{pid}/assets", files=files, headers=headers_a)
     assert uploaded.status_code == 200, uploaded.text
     asset_id = uploaded.json()["assets"][0]["id"]
-    quality = http.get(f"/assets/{asset_id}/quality", headers=headers)
+
+    quality = http.get(f"/assets/{asset_id}/quality", headers=headers_a)
     assert quality.json()["scores"]["resolution"] >= 25
-    labeled = http.post(f"/assets/{asset_id}/label", json={"label": "ceramic mug"}, headers=headers)
+    labeled = http.post(f"/assets/{asset_id}/label", json={"label": "ceramic mug"}, headers=headers_a)
     assert labeled.json()["label_locked"] is True
-    other = http.post("/auth/signup", json={"name": "Bea", "email": "bea@example.com", "password": test_password})
-    denied = http.get(f"/assets/{asset_id}/quality", headers={"Authorization": "Bearer " + other.json()["token"]})
-    assert denied.status_code == 404
+
+    # User B cannot read or modify User A's project or asset
+    assert http.post(f"/projects/{pid}/assets", files=files, headers=headers_b).status_code == 404
+    assert http.get(f"/assets/{asset_id}/quality", headers=headers_b).status_code == 404
+    assert http.post(f"/assets/{asset_id}/label", json={"label": "hijack"}, headers=headers_b).status_code == 404
+    assert http.post(f"/assets/{asset_id}/generate", headers=headers_b).status_code == 404
+
     for _ in range(8):
-        assert http.post(f"/assets/{asset_id}/generate", headers=headers).status_code == 200
-    limited = http.post(f"/assets/{asset_id}/generate", headers=headers)
+        assert http.post(f"/assets/{asset_id}/generate", headers=headers_a).status_code == 200
+    limited = http.post(f"/assets/{asset_id}/generate", headers=headers_a)
     assert limited.status_code == 429
     assert limited.json()["error"]["code"] == "RATE_LIMIT"
     if hasattr(db, "tables"):
@@ -72,6 +127,7 @@ def test_signup_project_upload_and_rate_limit(client, test_password):
 
 def test_meshops_and_version(client):
     http, db = client
+    headers = {"Authorization": f"Bearer {make_supabase_token(USER_A, 'ada@example.com')}"}
     obj = "o x\nv 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\nf 1 2 3\nf 2 4 3\n"
     verts, tris, watertight = parse_obj(obj)
     assert verts == 4 and tris == 2 and watertight is False
@@ -83,10 +139,10 @@ def test_meshops_and_version(client):
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO assets (id, name, status, source_filenames, input_key, label, label_locked)
-                VALUES (%s, %s, 'uploaded', %s, %s, 'object', false)
+                INSERT INTO assets (id, user_id, name, status, source_filenames, input_key, label, label_locked)
+                VALUES (%s, %s, %s, 'uploaded', %s, %s, 'object', false)
                 """,
-                (loose_id, "a.png", Jsonb(["a.png"]), "inputs/a.png"),
+                (loose_id, USER_A, "a.png", Jsonb(["a.png"]), "inputs/a.png"),
             )
         conn.commit()
     http.app.state.storage.put(f"assets/{loose_id}/outputs/model.obj", obj.encode())
@@ -95,12 +151,12 @@ def test_meshops_and_version(client):
 
     from app.services.job_queue import claim_job, complete_job, enqueue
 
-    job = enqueue(db, loose_id)
+    job = enqueue(db, loose_id, user_id=USER_A)
     claim_job(db, "w")
     complete_job(db, job["id"])
-    check = http.get(f"/assets/{loose_id}/export-check")
+    check = http.get(f"/assets/{loose_id}/export-check", headers=headers)
     assert check.status_code == 200
-    version = http.post(f"/assets/{loose_id}/versions", json={"tint": "#112233", "roughness": 0.4, "metalness": 0.1})
+    version = http.post(f"/assets/{loose_id}/versions", json={"tint": "#112233", "roughness": 0.4, "metalness": 0.1}, headers=headers)
     assert version.status_code == 200
     if hasattr(db, "tables"):
         assert len(db.tables["versions"]) == 1
@@ -109,20 +165,6 @@ def test_meshops_and_version(client):
             with conn.cursor() as cur:
                 cur.execute("SELECT COUNT(*) AS cnt FROM versions")
                 assert cur.fetchone()["cnt"] == 1
-
-
-def test_jwt_rejects_wrong_algorithm_or_key(client):
-    import jwt as pyjwt
-
-    http, _ = client
-    wrong_key_token = pyjwt.encode({"sub": "user-1"}, "wrong-secret-key-at-least-32-bytes!", algorithm="HS256")
-    assert http.get("/projects", headers={"Authorization": f"Bearer {wrong_key_token}"}).status_code == 401
-
-    wrong_alg_token = pyjwt.encode({"sub": "user-1"}, "wrong-secret-key-at-least-32-bytes!", algorithm="HS384")
-    assert http.get("/projects", headers={"Authorization": f"Bearer {wrong_alg_token}"}).status_code == 401
-
-    none_alg_token = pyjwt.encode({"sub": "user-1"}, "", algorithm="none")
-    assert http.get("/projects", headers={"Authorization": f"Bearer {none_alg_token}"}).status_code == 401
 
 
 def test_job_queue_rejects_invalid_ids(client):

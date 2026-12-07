@@ -10,11 +10,13 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "worker")]
 
+from conftest import make_supabase_token
 from app.main import create_app
 from app.services.job_queue import claim_job, complete_job, enqueue, fail_job, heartbeat, now, recover_stale
 from app.services.storage import LocalStorage
 from nexorra_worker import run_job
 
+USER_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 ASSET_ID = "11111111-1111-4111-8111-111111111111"
 
 
@@ -24,10 +26,10 @@ def db(pg_pool):
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO assets (id, name, status, source_filenames, input_key, label, label_locked)
-                VALUES (%s, %s, 'uploaded', %s, %s, %s, false)
+                INSERT INTO assets (id, user_id, name, status, source_filenames, input_key, label, label_locked)
+                VALUES (%s, %s, %s, 'uploaded', %s, %s, %s, false)
                 """,
-                (ASSET_ID, "mug.png", Jsonb(["mug.png"]), "inputs/a.png", "mug"),
+                (ASSET_ID, USER_ID, "mug.png", Jsonb(["mug.png"]), "inputs/a.png", "mug"),
             )
         conn.commit()
     return pg_pool
@@ -108,7 +110,9 @@ def test_generate_returns_job_id_and_serves_glb(tmp_path, db):
     storage.put("inputs/a.png", b"\x89PNG\r\n")
     app = create_app(db=db, storage=storage)
     client = TestClient(app)
-    created = client.post(f"/assets/{ASSET_ID}/generate")
+    headers = {"Authorization": f"Bearer {make_supabase_token(USER_ID)}"}
+
+    created = client.post(f"/assets/{ASSET_ID}/generate", headers=headers)
     assert created.status_code == 200
     job_id = created.json()["job_id"]
     view = client.get(f"/jobs/{job_id}")
@@ -116,7 +120,7 @@ def test_generate_returns_job_id_and_serves_glb(tmp_path, db):
     assert view.json()["status"] == "queued"
     assert view.json()["percent"] == 0
 
-    blocked = client.get(f"/assets/{ASSET_ID}/model")
+    blocked = client.get(f"/assets/{ASSET_ID}/model", headers=headers)
     assert blocked.status_code == 409
     assert blocked.json()["error"]["code"] == "NOT_READY"
 
@@ -137,9 +141,9 @@ def test_generate_returns_job_id_and_serves_glb(tmp_path, db):
     finished = client.get(f"/jobs/{job_id}").json()
     assert finished["status"] == "done"
     assert finished["stage"] == "uploading"
-    body = client.get(f"/assets/{ASSET_ID}/model")
+    body = client.get(f"/assets/{ASSET_ID}/model", headers=headers)
     assert body.status_code == 200
     assert body.content.startswith(b"glTF")
-    conf = client.get(f"/assets/{ASSET_ID}/confidence")
+    conf = client.get(f"/assets/{ASSET_ID}/confidence", headers=headers)
     assert conf.status_code == 200
     assert len(conf.content) == 12

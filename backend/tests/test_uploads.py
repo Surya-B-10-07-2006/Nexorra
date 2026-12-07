@@ -10,9 +10,12 @@ WORKER_DIR = ROOT / "worker"
 if str(WORKER_DIR) not in sys.path:
     sys.path.insert(0, str(WORKER_DIR))
 
+from conftest import make_supabase_token
 from app.main import create_app
 from app.services.storage import LocalStorage
 from nexorra_worker import preprocess_image
+
+USER_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 
 
 def _image_bytes(w: int, h: int, fmt: str = "PNG") -> bytes:
@@ -24,8 +27,7 @@ def _image_bytes(w: int, h: int, fmt: str = "PNG") -> bytes:
 def _authed_project(tmp_path, pg_pool):
     app = create_app(db=pg_pool, storage=LocalStorage(str(tmp_path)))
     client = TestClient(app)
-    res = client.post("/auth/signup", json={"name": "Tester", "email": "t@nexorra.local", "password": "Password123!"})
-    token = res.json()["token"]
+    token = make_supabase_token(USER_ID, "t@nexorra.local")
     headers = {"Authorization": f"Bearer {token}"}
     pid = client.post("/projects", json={"name": "Upload Test"}, headers=headers).json()["id"]
     return client, headers, pid

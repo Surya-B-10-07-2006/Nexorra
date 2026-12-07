@@ -1,18 +1,67 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import json
 import os
 from pathlib import Path
 import re
 import uuid
 
+from cryptography.hazmat.primitives.asymmetric import rsa
+import httpx
+import jwt
 from psycopg.types.json import Jsonb
 import pytest
 
-os.environ.setdefault("JWT_SECRET", "test-jwt-secret-that-is-at-least-32-characters-long")
 os.environ.setdefault("WORKER_TOKEN", "test-worker-token-that-is-at-least-32-chars-long")
 os.environ.setdefault("DATABASE_URL", "postgresql://postgres:postgres@127.0.0.1:5432/nexorra")
+os.environ.setdefault("SUPABASE_URL", "https://test-project.supabase.co")
+
+_RSA_PRIVATE_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+_RSA_PUBLIC_JWK = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(_RSA_PRIVATE_KEY.public_key()))
+_RSA_PUBLIC_JWK["kid"] = "test-kid-1"
+_RSA_PUBLIC_JWK["use"] = "sig"
+_RSA_PUBLIC_JWK["alg"] = "RS256"
+_TEST_JWKS = {"keys": [_RSA_PUBLIC_JWK]}
+
+
+def make_supabase_token(
+    user_id: str,
+    email: str = "user@example.com",
+    aud: str = "authenticated",
+    expires_delta: timedelta = timedelta(hours=1),
+    private_key=None,
+    kid: str = "test-kid-1",
+) -> str:
+    payload = {
+        "sub": str(user_id),
+        "email": email,
+        "aud": aud,
+        "exp": datetime.now(timezone.utc) + expires_delta,
+        "user_metadata": {"display_name": email.split("@")[0]},
+    }
+    return jwt.encode(
+        payload,
+        private_key or _RSA_PRIVATE_KEY,
+        algorithm="RS256",
+        headers={"kid": kid},
+    )
+
+
+@pytest.fixture(autouse=True)
+def mock_supabase_jwks(monkeypatch):
+    from app.services import auth as auth_svc
+
+    auth_svc.clear_jwks_cache()
+
+    def fake_get(url: str, **kwargs):
+        req = httpx.Request("GET", url)
+        if url.endswith("/.well-known/jwks.json"):
+            return httpx.Response(200, json=_TEST_JWKS, request=req)
+        return httpx.Response(401, json={"error": "unauthorized"}, request=req)
+
+    monkeypatch.setattr(httpx, "get", fake_get)
 
 
 def _unwrap(val):
@@ -46,22 +95,18 @@ class _InMemoryCursor:
     def _run(self, q: str, p: list) -> list[dict]:
         now = datetime.now(timezone.utc)
 
-        # USERS
-        if q.startswith("SELECT id FROM users WHERE email ="):
-            return [{"id": r["id"]} for r in self._tables["users"].values() if r["email"] == p[0]]
-        if q.startswith("INSERT INTO users "):
-            uid, email, name, pw_hash = p[0], p[1], p[2], p[3]
-            row = {"id": str(uid), "email": email, "name": name, "password_hash": pw_hash, "units": "cm", "created_at": now}
-            self._tables["users"][row["id"]] = row
-            return [{"id": row["id"], "email": email, "name": name}]
-        if q.startswith("SELECT id, email, name, password_hash FROM users WHERE email ="):
-            return [r for r in self._tables["users"].values() if r["email"] == p[0]]
-        if q.startswith("SELECT id, email, name, units FROM users WHERE id ="):
-            r = self._tables["users"].get(str(p[0]))
+        # PROFILES
+        if q.startswith("SELECT id, display_name, units FROM profiles WHERE id ="):
+            r = self._tables["profiles"].get(str(p[0]))
             return [r] if r else []
-        if q.startswith("SELECT units FROM users WHERE id ="):
-            r = self._tables["users"].get(str(p[0]))
+        if q.startswith("SELECT units FROM profiles WHERE id ="):
+            r = self._tables["profiles"].get(str(p[0]))
             return [{"units": r["units"]}] if r else []
+        if q.startswith("INSERT INTO profiles "):
+            pid, display_name, units = str(p[0]), p[1], p[2]
+            row = {"id": pid, "display_name": display_name, "units": units, "created_at": now}
+            self._tables["profiles"][pid] = row
+            return [row]
 
         # PROJECTS
         if q.startswith("SELECT * FROM projects WHERE id ="):
@@ -88,9 +133,13 @@ class _InMemoryCursor:
             if len(p) == 9:
                 aid, pid, uid, name, src_files, input_key, w, h, scores = p
                 label = "object"
+            elif len(p) == 6:
+                aid, uid, name, src_files, input_key, label = p
+                pid = w = h = scores = None
             elif len(p) == 5:
-                aid, name, src_files, input_key, label = p
-                pid = uid = w = h = scores = None
+                aid, uid, name, src_files, input_key = p
+                pid = w = h = scores = None
+                label = "object"
             elif len(p) == 4:
                 aid, name, src_files, input_key = p
                 pid = uid = w = h = scores = None
@@ -344,7 +393,7 @@ class InMemoryPgPool:
 
     def __init__(self):
         self.tables: dict[str, dict[str, dict]] = {
-            "users": {},
+            "profiles": {},
             "projects": {},
             "assets": {},
             "jobs": {},
@@ -363,11 +412,13 @@ def pg_pool():
         from app.db import create_pool
 
         pool = create_pool(test_url)
-        migration = Path(__file__).resolve().parents[1] / "migrations" / "0001_init.sql"
+        m1 = Path(__file__).resolve().parents[1] / "migrations" / "0001_init.sql"
+        m2 = Path(__file__).resolve().parents[1] / "migrations" / "0002_supabase_auth.sql"
         with pool.connection() as conn:
             with conn.cursor() as cur:
-                cur.execute(migration.read_text(encoding="utf-8"))
-                cur.execute("TRUNCATE users, projects, assets, jobs, versions CASCADE")
+                cur.execute(m1.read_text(encoding="utf-8"))
+                cur.execute(m2.read_text(encoding="utf-8"))
+                cur.execute("TRUNCATE profiles, projects, assets, jobs, versions CASCADE")
             conn.commit()
         try:
             yield pool

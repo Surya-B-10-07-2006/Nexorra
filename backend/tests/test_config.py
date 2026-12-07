@@ -16,9 +16,9 @@ def test_select_database_url_missing_raises():
         select_database_url({})
 
 
-def test_validate_secrets_rejects_missing_or_short():
-    with pytest.raises(RuntimeError, match="JWT_SECRET"):
-        validate_secrets({"JWT_SECRET": "short", "WORKER_TOKEN": "x" * 48})
+def test_validate_secrets_rejects_missing_or_short_worker_token():
     with pytest.raises(RuntimeError, match="WORKER_TOKEN"):
-        validate_secrets({"JWT_SECRET": "x" * 48, "WORKER_TOKEN": "short"})
-    validate_secrets({"JWT_SECRET": "x" * 32, "WORKER_TOKEN": "y" * 32})
+        validate_secrets({"WORKER_TOKEN": "short"})
+    with pytest.raises(RuntimeError, match="WORKER_TOKEN"):
+        validate_secrets({})
+    validate_secrets({"WORKER_TOKEN": "y" * 32})

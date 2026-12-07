@@ -11,11 +11,14 @@ WORKER_DIR = ROOT / "worker"
 if str(WORKER_DIR) not in sys.path:
     sys.path.insert(0, str(WORKER_DIR))
 
+from conftest import make_supabase_token
 from app.db import select_database_url
 from app.main import create_app
 from app.services.job_queue import claim_job
 from app.services.storage import LocalStorage
 from nexorra_worker import run_job
+
+USER_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 
 
 def _jpg_bytes(w: int, h: int) -> bytes:
@@ -36,10 +39,7 @@ def test_e2e_postgres_mode_with_mock_worker_and_exports(tmp_path, monkeypatch, p
     assert health.status_code == 200
     assert health.json() == {"ok": True, "db": "postgres"}
 
-    token = client.post(
-        "/auth/signup",
-        json={"name": "Supabase E2E", "email": "supabase@nexorra.local", "password": "Password123!"},
-    ).json()["token"]
+    token = make_supabase_token(USER_ID, "supabase@nexorra.local")
     headers = {"Authorization": f"Bearer {token}"}
 
     pid = client.post("/projects", json={"name": "Supabase Project"}, headers=headers).json()["id"]

@@ -77,9 +77,14 @@ def verify_supabase_token(token: str) -> dict:
                 audience="authenticated",
                 options={"require": ["exp", "sub"]},
             )
-    except jwt.PyJWTError as exc:
+    except (
+        jwt.ExpiredSignatureError,
+        jwt.InvalidAudienceError,
+        jwt.InvalidSignatureError,
+        jwt.MissingRequiredClaimError,
+    ) as exc:
         raise APIError(401, "AUTH_INVALID", "That session is not valid.") from exc
-    except httpx.HTTPError:
+    except (jwt.PyJWTError, httpx.HTTPError):
         pass
 
     try:
