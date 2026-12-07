@@ -1,17 +1,22 @@
-"""MongoDB jobs collection is the queue. No Redis."""
+"""Postgres jobs table is the queue. No Redis."""
+
+from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import uuid
 
-from bson import ObjectId
-from pymongo import ReturnDocument
+from psycopg.types.json import Jsonb
 
 from app.services.job_state import MAX_RETRIES, STALE_AFTER_SECONDS
 
 
-def _require_id(value, name: str = "job_id"):
-    if isinstance(value, (dict, list)) or not isinstance(value, (str, ObjectId)):
-        raise ValueError(f"Invalid {name}: expected str or ObjectId")
-    return value
+def _require_id(value, name: str = "job_id") -> str:
+    if isinstance(value, (dict, list)) or not isinstance(value, (str, uuid.UUID)):
+        raise ValueError(f"Invalid {name}: expected str or UUID")
+    try:
+        return str(uuid.UUID(str(value)))
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"Invalid {name}: malformed UUID") from exc
 
 
 def _require_str(value, name: str) -> str:
@@ -20,113 +25,196 @@ def _require_str(value, name: str) -> str:
     return value
 
 
-def now():
+def now() -> datetime:
     return datetime.now(timezone.utc)
 
 
 def enqueue(db, asset_id: str, request_id: str | None = None, user_id: str | None = None) -> dict:
-    job = {
-        "asset_id": asset_id,
-        "user_id": user_id,
-        "status": "queued",
-        "stage": "queued",
-        "percent": 0,
-        "error": None,
-        "retries": 0,
-        "worker_id": None,
-        "heartbeat": now(),
-        "created_at": now(),
-        "request_id": request_id,
-        "stage_times": {},
-        "peak_gpu_mb": None,
-    }
-    result = db.jobs.insert_one(job)
-    job["_id"] = result.inserted_id
-    return job
+    asset_uuid = _require_id(asset_id, "asset_id")
+    user_uuid = _require_id(user_id, "user_id") if user_id is not None else None
+    with db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO jobs (
+                    asset_id, user_id, status, stage, percent, error,
+                    attempts, worker_id, heartbeat_at, request_id, stage_times, outputs
+                )
+                VALUES (%s, %s, 'queued', 'queued', 0, NULL, 0, NULL, now(), %s, %s, %s)
+                RETURNING *
+                """,
+                (asset_uuid, user_uuid, request_id, Jsonb({}), Jsonb({})),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    return row
 
 
 def claim_job(db, worker_id: str) -> dict | None:
-    return db.jobs.find_one_and_update(
-        {"status": "queued"},
-        {
-            "$set": {
-                "status": "running",
-                "worker_id": worker_id,
-                "stage": "removing_background",
-                "percent": 1,
-                "heartbeat": now(),
-                "error": None,
-            }
-        },
-        sort=[("created_at", 1)],
-        return_document=ReturnDocument.AFTER,
-    )
+    worker_id = _require_str(worker_id, "worker_id")
+    with db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE jobs
+                SET status = 'running',
+                    worker_id = %s,
+                    stage = 'removing_background',
+                    percent = 1,
+                    heartbeat_at = now(),
+                    error = NULL,
+                    updated_at = now()
+                WHERE id = (
+                    SELECT id
+                    FROM jobs
+                    WHERE status = 'queued'
+                    ORDER BY created_at ASC
+                    FOR UPDATE SKIP LOCKED
+                    LIMIT 1
+                )
+                RETURNING *
+                """,
+                (worker_id,),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    return row
 
 
 def heartbeat(db, job_id, stage: str, percent: int, worker_id: str | None = None) -> dict | None:
-    job_id = _require_id(job_id, "job_id")
+    jid = _require_id(job_id, "job_id")
     stage = _require_str(stage, "stage")
-    query = {"_id": job_id, "status": "running"}
     if worker_id is not None:
-        query["worker_id"] = _require_str(worker_id, "worker_id")
-    return db.jobs.find_one_and_update(
-        query,
-        {"$set": {"stage": stage, "percent": percent, "heartbeat": now()}},
-        return_document=ReturnDocument.AFTER,
-    )
+        worker_id = _require_str(worker_id, "worker_id")
+    with db.connection() as conn:
+        with conn.cursor() as cur:
+            if worker_id is not None:
+                cur.execute(
+                    """
+                    UPDATE jobs
+                    SET stage = %s, percent = %s, heartbeat_at = now(), updated_at = now()
+                    WHERE id = %s AND status = 'running' AND worker_id = %s
+                    RETURNING *
+                    """,
+                    (stage, int(percent), jid, worker_id),
+                )
+            else:
+                cur.execute(
+                    """
+                    UPDATE jobs
+                    SET stage = %s, percent = %s, heartbeat_at = now(), updated_at = now()
+                    WHERE id = %s AND status = 'running'
+                    RETURNING *
+                    """,
+                    (stage, int(percent), jid),
+                )
+            row = cur.fetchone()
+        conn.commit()
+    return row
 
 
 def complete_job(db, job_id) -> dict | None:
-    job_id = _require_id(job_id, "job_id")
-    return db.jobs.find_one_and_update(
-        {"_id": job_id, "status": "running"},
-        {"$set": {"status": "done", "stage": "uploading", "percent": 100, "heartbeat": now(), "error": None}},
-        return_document=ReturnDocument.AFTER,
-    )
+    jid = _require_id(job_id, "job_id")
+    with db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE jobs
+                SET status = 'done',
+                    stage = 'uploading',
+                    percent = 100,
+                    heartbeat_at = now(),
+                    error = NULL,
+                    updated_at = now()
+                WHERE id = %s AND status = 'running'
+                RETURNING *
+                """,
+                (jid,),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    return row
 
 
 def fail_job(db, job_id, message: str, stage: str | None = None) -> dict | None:
-    job_id = _require_id(job_id, "job_id")
-    fields = {"status": "failed", "error": message, "heartbeat": now(), "percent": 0}
-    if stage:
-        fields["stage"] = stage
-    return db.jobs.find_one_and_update(
-        {"_id": job_id},
-        {"$set": fields},
-        return_document=ReturnDocument.AFTER,
-    )
+    jid = _require_id(job_id, "job_id")
+    message = _require_str(message, "message")
+    if stage is not None:
+        stage = _require_str(stage, "stage")
+    with db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE jobs
+                SET status = 'failed',
+                    error = %s,
+                    heartbeat_at = now(),
+                    percent = 0,
+                    stage = COALESCE(%s, stage),
+                    updated_at = now()
+                WHERE id = %s
+                RETURNING *
+                """,
+                (message, stage, jid),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    return row
 
 
 def recover_stale(db, stale_after_seconds: int = STALE_AFTER_SECONDS) -> list[dict]:
     cutoff = now() - timedelta(seconds=stale_after_seconds)
-    changed = []
-    stale = list(db.jobs.find({"status": "running", "heartbeat": {"$lt": cutoff}}))
-    for job in stale:
-        retries = int(job.get("retries") or 0) + 1
-        if retries >= MAX_RETRIES:
-            updated = fail_job(db, job["_id"], "Worker heartbeat timed out.", stage=job.get("stage"))
-            if updated:
-                db.jobs.update_one({"_id": job["_id"]}, {"$set": {"retries": retries}})
-                updated["retries"] = retries
-                changed.append(updated)
-        else:
-            updated = db.jobs.find_one_and_update(
-                {"_id": job["_id"], "status": "running"},
-                {
-                    "$set": {
-                        "status": "queued",
-                        "stage": "queued",
-                        "percent": 0,
-                        "worker_id": None,
-                        "retries": retries,
-                        "heartbeat": now(),
-                        "error": "Re-queued after a stale worker.",
-                    }
-                },
-                return_document=ReturnDocument.AFTER,
+    changed: list[dict] = []
+    with db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, stage, attempts
+                FROM jobs
+                WHERE status = 'running' AND heartbeat_at < %s
+                """,
+                (cutoff,),
             )
-            if updated:
-                changed.append(updated)
+            stale = cur.fetchall()
+            for job in stale:
+                attempts = int(job.get("attempts") or 0) + 1
+                if attempts >= MAX_RETRIES:
+                    cur.execute(
+                        """
+                        UPDATE jobs
+                        SET status = 'failed',
+                            error = %s,
+                            attempts = %s,
+                            percent = 0,
+                            stage = COALESCE(%s, stage),
+                            heartbeat_at = now(),
+                            updated_at = now()
+                        WHERE id = %s AND status = 'running'
+                        RETURNING *
+                        """,
+                        ("Worker heartbeat timed out.", attempts, job.get("stage"), str(job["id"])),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        UPDATE jobs
+                        SET status = 'queued',
+                            stage = 'queued',
+                            percent = 0,
+                            worker_id = NULL,
+                            attempts = %s,
+                            heartbeat_at = now(),
+                            error = %s,
+                            updated_at = now()
+                        WHERE id = %s AND status = 'running'
+                        RETURNING *
+                        """,
+                        (attempts, "Re-queued after a stale worker.", str(job["id"])),
+                    )
+                updated = cur.fetchone()
+                if updated:
+                    changed.append(updated)
+        conn.commit()
     return changed
 
 
@@ -134,11 +222,11 @@ def public_job(job: dict | None) -> dict | None:
     if not job:
         return None
     return {
-        "job_id": str(job["_id"]),
-        "asset_id": job.get("asset_id"),
+        "job_id": str(job["id"]),
+        "asset_id": str(job["asset_id"]),
         "status": job.get("status"),
         "stage": job.get("stage"),
         "percent": job.get("percent", 0),
         "error": job.get("error"),
-        "retries": job.get("retries", 0),
+        "retries": job.get("attempts", 0),
     }

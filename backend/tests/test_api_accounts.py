@@ -4,9 +4,9 @@ import struct
 import zlib
 from pathlib import Path
 
-import mongomock
-import pytest
 from fastapi.testclient import TestClient
+from psycopg.types.json import Jsonb
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "worker")]
@@ -26,10 +26,9 @@ def png(w: int, h: int) -> bytes:
 
 
 @pytest.fixture
-def client(tmp_path):
-    db = mongomock.MongoClient()["nexorra"]
-    app = create_app(db=db, storage=LocalStorage(str(tmp_path)))
-    return TestClient(app), db
+def client(tmp_path, pg_pool):
+    app = create_app(db=pg_pool, storage=LocalStorage(str(tmp_path)))
+    return TestClient(app), pg_pool
 
 
 @pytest.fixture
@@ -62,7 +61,13 @@ def test_signup_project_upload_and_rate_limit(client, test_password):
     limited = http.post(f"/assets/{asset_id}/generate", headers=headers)
     assert limited.status_code == 429
     assert limited.json()["error"]["code"] == "RATE_LIMIT"
-    assert db.jobs.find_one()["request_id"]
+    if hasattr(db, "tables"):
+        assert any(j["request_id"] for j in db.tables["jobs"].values())
+    else:
+        with db.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT request_id FROM jobs LIMIT 1")
+                assert cur.fetchone()["request_id"]
 
 
 def test_meshops_and_version(client):
@@ -72,22 +77,38 @@ def test_meshops_and_version(client):
     assert verts == 4 and tris == 2 and watertight is False
     notes = export_checks(obj, b"solid x\nendsolid x\n", "mm")
     assert any(n["target"] == "unity" and n["level"] == "pass" for n in notes)
-    db.assets.insert_one({"_id": "loose", "input_key": "inputs/a.png"})
-    http.app.state.storage.put("assets/loose/outputs/model.obj", obj.encode())
-    http.app.state.storage.put("assets/loose/outputs/model.stl", b"solid x\nendsolid x\n")
-    http.app.state.storage.put("assets/loose/outputs/model.glb", b"glTF-mesh")
-    from app.services.job_queue import claim_job, enqueue
 
-    job = enqueue(db, "loose")
+    loose_id = "22222222-2222-4222-8222-222222222222"
+    with db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO assets (id, name, status, source_filenames, input_key, label, label_locked)
+                VALUES (%s, %s, 'uploaded', %s, %s, 'object', false)
+                """,
+                (loose_id, "a.png", Jsonb(["a.png"]), "inputs/a.png"),
+            )
+        conn.commit()
+    http.app.state.storage.put(f"assets/{loose_id}/outputs/model.obj", obj.encode())
+    http.app.state.storage.put(f"assets/{loose_id}/outputs/model.stl", b"solid x\nendsolid x\n")
+    http.app.state.storage.put(f"assets/{loose_id}/outputs/model.glb", b"glTF-mesh")
+
+    from app.services.job_queue import claim_job, complete_job, enqueue
+
+    job = enqueue(db, loose_id)
     claim_job(db, "w")
-    from app.services.job_queue import complete_job
-
-    complete_job(db, job["_id"])
-    check = http.get("/assets/loose/export-check")
+    complete_job(db, job["id"])
+    check = http.get(f"/assets/{loose_id}/export-check")
     assert check.status_code == 200
-    version = http.post("/assets/loose/versions", json={"tint": "#112233", "roughness": 0.4, "metalness": 0.1})
+    version = http.post(f"/assets/{loose_id}/versions", json={"tint": "#112233", "roughness": 0.4, "metalness": 0.1})
     assert version.status_code == 200
-    assert db.versions.count_documents({}) == 1
+    if hasattr(db, "tables"):
+        assert len(db.tables["versions"]) == 1
+    else:
+        with db.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) AS cnt FROM versions")
+                assert cur.fetchone()["cnt"] == 1
 
 
 def test_jwt_rejects_wrong_algorithm_or_key(client):
@@ -104,14 +125,14 @@ def test_jwt_rejects_wrong_algorithm_or_key(client):
     assert http.get("/projects", headers={"Authorization": f"Bearer {none_alg_token}"}).status_code == 401
 
 
-def test_job_queue_rejects_nosql_operators(client):
+def test_job_queue_rejects_invalid_ids(client):
     from app.services.job_queue import complete_job, fail_job, heartbeat
 
     _, db = client
     with pytest.raises(ValueError):
         heartbeat(db, {"$ne": None}, "stage", 10)
     with pytest.raises(ValueError):
-        heartbeat(db, "job-1", "stage", 10, worker_id={"$ne": None})
+        heartbeat(db, "00000000-0000-4000-8000-000000000001", "stage", 10, worker_id={"$ne": None})
     with pytest.raises(ValueError):
         complete_job(db, {"$ne": None})
     with pytest.raises(ValueError):

@@ -1,29 +1,19 @@
 import pytest
 
-from app.main import select_mongo_uri, validate_secrets
+from app.db import select_database_url
+from app.main import validate_secrets
 
 
-def test_select_mongo_uri_local_default():
-    env = {
-        "MONGODB_URI": "mongodb://127.0.0.1:27017/nexorra",
-        "MONGODB_ATLAS_URI": "mongodb+srv://user:pass@cluster/nexorra",
-    }
-    assert select_mongo_uri(env) == "mongodb://127.0.0.1:27017/nexorra"
-    assert select_mongo_uri({**env, "DB_MODE": "local"}) == "mongodb://127.0.0.1:27017/nexorra"
+def test_select_database_url_returns_pooler_url():
+    env = {"DATABASE_URL": "postgresql://postgres.proj:pw@aws-0-us-east-1.pooler.supabase.com:6543/postgres"}
+    assert select_database_url(env) == env["DATABASE_URL"]
 
 
-def test_select_mongo_uri_atlas():
-    env = {
-        "DB_MODE": "atlas",
-        "MONGODB_URI": "mongodb://127.0.0.1:27017/nexorra",
-        "MONGODB_ATLAS_URI": "mongodb+srv://user:pass@cluster/nexorra",
-    }
-    assert select_mongo_uri(env) == "mongodb+srv://user:pass@cluster/nexorra"
-
-
-def test_select_mongo_uri_atlas_missing_raises():
-    with pytest.raises(RuntimeError, match="MONGODB_ATLAS_URI"):
-        select_mongo_uri({"DB_MODE": "atlas", "MONGODB_ATLAS_URI": ""})
+def test_select_database_url_missing_raises():
+    with pytest.raises(RuntimeError, match="DATABASE_URL"):
+        select_database_url({"DATABASE_URL": ""})
+    with pytest.raises(RuntimeError, match="DATABASE_URL"):
+        select_database_url({})
 
 
 def test_validate_secrets_rejects_missing_or_short():

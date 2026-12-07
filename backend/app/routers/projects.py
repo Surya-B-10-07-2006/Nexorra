@@ -3,6 +3,7 @@ import uuid
 
 from fastapi import APIRouter, File, Request, UploadFile
 from PIL import Image, UnidentifiedImageError
+from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
 from app.errors import APIError
@@ -23,6 +24,13 @@ SUPPORTED_FORMATS = {"PNG", "JPEG", "WEBP"}
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 MIN_SIDE_PX = 128
 MAX_SIDE_PX = 8000
+
+
+def _parse_uuid(value: str, code: str, message: str) -> str:
+    try:
+        return str(uuid.UUID(str(value)))
+    except (ValueError, TypeError):
+        raise APIError(404, code, message) from None
 
 
 def _inspect_image(data: bytes) -> tuple[int, int] | None:
@@ -60,7 +68,11 @@ def quality_for(data: bytes, width: int, height: int) -> dict:
 
 def require_project(request: Request, project_id: str) -> dict:
     uid = user_id_from_request(request)
-    project = request.app.state.db.projects.find_one({"_id": project_id})
+    pid = _parse_uuid(project_id, "PROJECT_NOT_FOUND", "That project is not on this account.")
+    with request.app.state.db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM projects WHERE id = %s", (pid,))
+            project = cur.fetchone()
     if not project or not owns(project, uid):
         raise APIError(404, "PROJECT_NOT_FOUND", "That project is not on this account.")
     return project
@@ -69,16 +81,33 @@ def require_project(request: Request, project_id: str) -> dict:
 @router.post("/projects")
 def create_project(body: ProjectBody, request: Request):
     uid = user_id_from_request(request)
-    doc = {"_id": uuid.uuid4().hex, "user_id": uid, "name": body.name.strip(), "asset_ids": []}
-    request.app.state.db.projects.insert_one(doc)
-    return {"id": doc["_id"], "name": doc["name"]}
+    pid = str(uuid.uuid4())
+    with request.app.state.db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO projects (id, user_id, name, asset_ids)
+                VALUES (%s, %s, %s, %s)
+                RETURNING id, name
+                """,
+                (pid, uid, body.name.strip(), Jsonb([])),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    return {"id": str(row["id"]), "name": row["name"]}
 
 
 @router.get("/projects")
 def list_projects(request: Request):
     uid = user_id_from_request(request)
-    rows = list(request.app.state.db.projects.find({"user_id": uid}))
-    return [{"id": row["_id"], "name": row["name"], "asset_ids": row.get("asset_ids", [])} for row in rows]
+    with request.app.state.db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, name, asset_ids FROM projects WHERE user_id = %s ORDER BY created_at ASC",
+                (uid,),
+            )
+            rows = cur.fetchall()
+    return [{"id": str(row["id"]), "name": row["name"], "asset_ids": row.get("asset_ids") or []} for row in rows]
 
 
 @router.post("/projects/{project_id}/assets")
@@ -104,49 +133,75 @@ async def upload_assets(project_id: str, request: Request, files: list[UploadFil
                 f"{upload.filename} is {width}×{height}. Shorter side must be at least 128 px and longer side at most 8000 px. Nothing was saved.",
             )
         blobs.append((upload.filename or "photo", data, width, height))
-    for name, data, width, height in blobs:
-        asset_id = uuid.uuid4().hex
-        key = f"assets/{asset_id}/input"
-        request.app.state.storage.put(key, data)
-        scores = quality_for(data, width, height)
-        doc = {
-            "_id": asset_id,
-            "project_id": project["_id"],
-            "user_id": uid,
-            "name": name,
-            "input_key": key,
-            "width": width,
-            "height": height,
-            "scores": scores,
-            "label": "object",
-            "label_locked": False,
-        }
-        request.app.state.db.assets.insert_one(doc)
-        saved.append({"id": asset_id, "name": name, "width": width, "height": height, "scores": scores})
-    request.app.state.db.projects.update_one(
-        {"_id": project["_id"]},
-        {"$push": {"asset_ids": {"$each": [row["id"] for row in saved]}}},
-    )
+
+    with request.app.state.db.connection() as conn:
+        with conn.cursor() as cur:
+            for name, data, width, height in blobs:
+                asset_id = str(uuid.uuid4())
+                key = f"assets/{asset_id}/input"
+                request.app.state.storage.put(key, data)
+                scores = quality_for(data, width, height)
+                cur.execute(
+                    """
+                    INSERT INTO assets (
+                        id, project_id, user_id, name, status, source_filenames,
+                        input_key, width, height, scores, label, label_locked
+                    )
+                    VALUES (%s, %s, %s, %s, 'uploaded', %s, %s, %s, %s, %s, 'object', false)
+                    """,
+                    (
+                        asset_id,
+                        str(project["id"]),
+                        uid,
+                        name,
+                        Jsonb([name]),
+                        key,
+                        width,
+                        height,
+                        Jsonb(scores),
+                    ),
+                )
+                saved.append({"id": asset_id, "name": name, "width": width, "height": height, "scores": scores})
+            new_ids = [row["id"] for row in saved]
+            cur.execute(
+                """
+                UPDATE projects
+                SET asset_ids = COALESCE(asset_ids, '[]'::jsonb) || %s::jsonb
+                WHERE id = %s
+                """,
+                (Jsonb(new_ids), str(project["id"])),
+            )
+        conn.commit()
     return {"assets": saved}
 
 
 @router.get("/assets/{asset_id}/quality")
 def quality(asset_id: str, request: Request):
     uid = user_id_from_request(request)
-    asset = request.app.state.db.assets.find_one({"_id": asset_id})
+    aid = _parse_uuid(asset_id, "ASSET_NOT_FOUND", "That asset is not on this account.")
+    with request.app.state.db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, user_id, scores FROM assets WHERE id = %s", (aid,))
+            asset = cur.fetchone()
     if not asset or not owns(asset, uid):
         raise APIError(404, "ASSET_NOT_FOUND", "That asset is not on this account.")
-    return {"asset_id": asset_id, "scores": asset.get("scores")}
+    return {"asset_id": str(asset["id"]), "scores": asset.get("scores")}
 
 
 @router.post("/assets/{asset_id}/label")
 def set_label(asset_id: str, body: LabelBody, request: Request):
     uid = user_id_from_request(request)
-    asset = request.app.state.db.assets.find_one({"_id": asset_id})
-    if not asset or not owns(asset, uid):
-        raise APIError(404, "ASSET_NOT_FOUND", "That asset is not on this account.")
-    request.app.state.db.assets.update_one(
-        {"_id": asset_id},
-        {"$set": {"label": body.label.strip(), "label_locked": True}},
-    )
-    return {"asset_id": asset_id, "label": body.label.strip(), "label_locked": True}
+    aid = _parse_uuid(asset_id, "ASSET_NOT_FOUND", "That asset is not on this account.")
+    label = body.label.strip()
+    with request.app.state.db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, user_id FROM assets WHERE id = %s", (aid,))
+            asset = cur.fetchone()
+            if not asset or not owns(asset, uid):
+                raise APIError(404, "ASSET_NOT_FOUND", "That asset is not on this account.")
+            cur.execute(
+                "UPDATE assets SET label = %s, label_locked = true, updated_at = now() WHERE id = %s",
+                (label, aid),
+            )
+        conn.commit()
+    return {"asset_id": aid, "label": label, "label_locked": True}

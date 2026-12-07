@@ -1,4 +1,5 @@
 import os
+import uuid
 
 from fastapi import APIRouter, Request
 from fastapi.responses import Response
@@ -21,20 +22,21 @@ def require_worker(request: Request) -> None:
         raise APIError(401, "WORKER_UNAUTHORIZED", "Missing or invalid X-Worker-Token.")
 
 
-def _oid(job_id: str):
-    from bson import ObjectId
-    from bson.errors import InvalidId
-
+def _parse_uuid(value: str, code: str, message: str, details: dict | None = None) -> str:
     try:
-        return ObjectId(job_id)
-    except (InvalidId, TypeError):
-        raise APIError(404, "JOB_NOT_FOUND", "That job does not exist.", {"job_id": job_id}) from None
+        return str(uuid.UUID(str(value)))
+    except (ValueError, TypeError):
+        raise APIError(404, code, message, details) from None
 
 
 @router.get("/assets/{asset_id}/input")
 def input_image(asset_id: str, request: Request):
     require_worker(request)
-    asset = request.app.state.db.assets.find_one({"_id": asset_id})
+    aid = _parse_uuid(asset_id, "ASSET_NOT_FOUND", "No input image for this asset.", {"asset_id": asset_id})
+    with request.app.state.db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT input_key FROM assets WHERE id = %s", (aid,))
+            asset = cur.fetchone()
     if not asset or not asset.get("input_key"):
         raise APIError(404, "ASSET_NOT_FOUND", "No input image for this asset.", {"asset_id": asset_id})
     data = request.app.state.storage.get(asset["input_key"])
@@ -48,10 +50,11 @@ async def put_output(asset_id: str, filename: str, request: Request):
     require_worker(request)
     if filename not in OUTPUT_FILES:
         raise APIError(400, "BAD_OUTPUT", "That output name is not part of the pipeline.", {"filename": filename})
+    aid = _parse_uuid(asset_id, "ASSET_NOT_FOUND", "That asset does not exist.", {"asset_id": asset_id})
     body = await request.body()
     if not body:
         raise APIError(400, "EMPTY_OUTPUT", "Refusing an empty file.", {"filename": filename})
-    request.app.state.storage.put(output_key(asset_id, filename), body)
+    request.app.state.storage.put(output_key(aid, filename), body)
     return {"ok": True, "filename": filename, "bytes": len(body)}
 
 
@@ -60,7 +63,8 @@ def post_heartbeat(job_id: str, body: HeartbeatBody, request: Request):
     require_worker(request)
     if body.stage not in STAGE_PERCENT and body.stage != "queued":
         raise APIError(400, "BAD_STAGE", "Unknown stage.", {"stage": body.stage})
-    job = heartbeat(request.app.state.db, _oid(job_id), body.stage, body.percent)
+    jid = _parse_uuid(job_id, "JOB_NOT_FOUND", "That job does not exist.", {"job_id": job_id})
+    job = heartbeat(request.app.state.db, jid, body.stage, body.percent)
     if not job:
         raise APIError(409, "NOT_RUNNING", "Job is not running.", {"job_id": job_id})
     return public_job(job)
@@ -69,7 +73,8 @@ def post_heartbeat(job_id: str, body: HeartbeatBody, request: Request):
 @router.post("/jobs/{job_id}/complete")
 def post_complete(job_id: str, request: Request):
     require_worker(request)
-    job = complete_job(request.app.state.db, _oid(job_id))
+    jid = _parse_uuid(job_id, "JOB_NOT_FOUND", "That job does not exist.", {"job_id": job_id})
+    job = complete_job(request.app.state.db, jid)
     if not job:
         raise APIError(409, "NOT_RUNNING", "Job is not running.", {"job_id": job_id})
     return public_job(job)
@@ -78,7 +83,8 @@ def post_complete(job_id: str, request: Request):
 @router.post("/jobs/{job_id}/fail")
 def post_fail(job_id: str, body: FailBody, request: Request):
     require_worker(request)
-    job = fail_job(request.app.state.db, _oid(job_id), body.message, body.stage)
+    jid = _parse_uuid(job_id, "JOB_NOT_FOUND", "That job does not exist.", {"job_id": job_id})
+    job = fail_job(request.app.state.db, jid, body.message, body.stage)
     if not job:
         raise APIError(404, "JOB_NOT_FOUND", "That job does not exist.", {"job_id": job_id})
     return public_job(job)

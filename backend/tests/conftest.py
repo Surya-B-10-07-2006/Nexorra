@@ -1,5 +1,377 @@
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timezone
 import os
+from pathlib import Path
+import re
+import uuid
+
+from psycopg.types.json import Jsonb
+import pytest
 
 os.environ.setdefault("JWT_SECRET", "test-jwt-secret-that-is-at-least-32-characters-long")
 os.environ.setdefault("WORKER_TOKEN", "test-worker-token-that-is-at-least-32-chars-long")
-os.environ.setdefault("DB_MODE", "local")
+os.environ.setdefault("DATABASE_URL", "postgresql://postgres:postgres@127.0.0.1:5432/nexorra")
+
+
+def _unwrap(val):
+    if isinstance(val, Jsonb):
+        return val.obj
+    return val
+
+
+class _InMemoryCursor:
+    def __init__(self, tables: dict[str, dict[str, dict]]):
+        self._tables = tables
+        self._rows: list[dict] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def execute(self, sql: str, params=()):
+        q = " ".join(sql.split())
+        p = [_unwrap(x) for x in (params or ())]
+        self._rows = self._run(q, p)
+
+    def fetchone(self):
+        return dict(self._rows[0]) if self._rows else None
+
+    def fetchall(self):
+        return [dict(r) for r in self._rows]
+
+    def _run(self, q: str, p: list) -> list[dict]:
+        now = datetime.now(timezone.utc)
+
+        # USERS
+        if q.startswith("SELECT id FROM users WHERE email ="):
+            return [{"id": r["id"]} for r in self._tables["users"].values() if r["email"] == p[0]]
+        if q.startswith("INSERT INTO users "):
+            uid, email, name, pw_hash = p[0], p[1], p[2], p[3]
+            row = {"id": str(uid), "email": email, "name": name, "password_hash": pw_hash, "units": "cm", "created_at": now}
+            self._tables["users"][row["id"]] = row
+            return [{"id": row["id"], "email": email, "name": name}]
+        if q.startswith("SELECT id, email, name, password_hash FROM users WHERE email ="):
+            return [r for r in self._tables["users"].values() if r["email"] == p[0]]
+        if q.startswith("SELECT id, email, name, units FROM users WHERE id ="):
+            r = self._tables["users"].get(str(p[0]))
+            return [r] if r else []
+        if q.startswith("SELECT units FROM users WHERE id ="):
+            r = self._tables["users"].get(str(p[0]))
+            return [{"units": r["units"]}] if r else []
+
+        # PROJECTS
+        if q.startswith("SELECT * FROM projects WHERE id ="):
+            r = self._tables["projects"].get(str(p[0]))
+            return [r] if r else []
+        if q.startswith("INSERT INTO projects "):
+            pid, uid, name, asset_ids = str(p[0]), str(p[1]), p[2], list(p[3])
+            row = {"id": pid, "user_id": uid, "name": name, "asset_ids": asset_ids, "created_at": now}
+            self._tables["projects"][pid] = row
+            return [{"id": pid, "name": name}]
+        if q.startswith("SELECT id, name, asset_ids FROM projects WHERE user_id ="):
+            rows = [r for r in self._tables["projects"].values() if r["user_id"] == str(p[0])]
+            rows.sort(key=lambda r: r["created_at"])
+            return rows
+        if q.startswith("UPDATE projects SET asset_ids ="):
+            new_ids, pid = list(p[0]), str(p[1])
+            row = self._tables["projects"].get(pid)
+            if row:
+                row["asset_ids"] = list(row.get("asset_ids") or []) + new_ids
+            return []
+
+        # ASSETS
+        if q.startswith("INSERT INTO assets "):
+            if len(p) == 9:
+                aid, pid, uid, name, src_files, input_key, w, h, scores = p
+                label = "object"
+            elif len(p) == 5:
+                aid, name, src_files, input_key, label = p
+                pid = uid = w = h = scores = None
+            elif len(p) == 4:
+                aid, name, src_files, input_key = p
+                pid = uid = w = h = scores = None
+                label = "object"
+            else:
+                raise ValueError(f"Unexpected INSERT INTO assets params: {len(p)}")
+            row = {
+                "id": str(aid),
+                "project_id": str(pid) if pid else None,
+                "user_id": str(uid) if uid else None,
+                "name": name,
+                "status": "uploaded",
+                "source_filenames": list(src_files),
+                "input_key": input_key,
+                "width": w,
+                "height": h,
+                "scores": scores,
+                "label": label,
+                "label_locked": False,
+                "label_confidence": None,
+                "created_at": now,
+                "updated_at": now,
+            }
+            self._tables["assets"][row["id"]] = row
+            return []
+        if q.startswith("SELECT id, user_id, scores FROM assets WHERE id ="):
+            r = self._tables["assets"].get(str(p[0]))
+            return [r] if r else []
+        if q.startswith("SELECT id, user_id FROM assets WHERE id ="):
+            r = self._tables["assets"].get(str(p[0]))
+            return [r] if r else []
+        if q.startswith("SELECT * FROM assets WHERE id ="):
+            r = self._tables["assets"].get(str(p[0]))
+            return [r] if r else []
+        if q.startswith("SELECT input_key FROM assets WHERE id ="):
+            r = self._tables["assets"].get(str(p[0]))
+            return [{"input_key": r["input_key"]}] if r else []
+        if q.startswith("UPDATE assets SET label = %s, label_locked = true"):
+            r = self._tables["assets"].get(str(p[1]))
+            if r:
+                r["label"] = p[0]
+                r["label_locked"] = True
+                r["updated_at"] = now
+            return []
+        if q.startswith("UPDATE assets SET label = %s, label_confidence = %s"):
+            r = self._tables["assets"].get(str(p[2]))
+            if r:
+                r["label"] = p[0]
+                r["label_confidence"] = p[1]
+                r["updated_at"] = now
+            return []
+
+        # JOBS
+        if q.startswith("INSERT INTO jobs "):
+            jid = str(uuid.uuid4())
+            asset_id, user_id, request_id, stage_times, outputs = p
+            row = {
+                "id": jid,
+                "asset_id": str(asset_id),
+                "user_id": str(user_id) if user_id else None,
+                "status": "queued",
+                "stage": "queued",
+                "percent": 0,
+                "worker_id": None,
+                "heartbeat_at": now,
+                "attempts": 0,
+                "error": None,
+                "request_id": request_id,
+                "stage_times": dict(stage_times),
+                "peak_gpu_mb": None,
+                "input_width": None,
+                "input_height": None,
+                "outputs": dict(outputs),
+                "created_at": now,
+                "updated_at": now,
+            }
+            self._tables["jobs"][jid] = row
+            return [row]
+        if "FOR UPDATE SKIP LOCKED" in q:
+            queued = [r for r in self._tables["jobs"].values() if r["status"] == "queued"]
+            if not queued:
+                return []
+            queued.sort(key=lambda r: r["created_at"])
+            job = queued[0]
+            job.update({
+                "status": "running",
+                "worker_id": p[0],
+                "stage": "removing_background",
+                "percent": 1,
+                "heartbeat_at": now,
+                "error": None,
+                "updated_at": now,
+            })
+            return [job]
+        if q.startswith("UPDATE jobs SET stage = %s, percent = %s"):
+            stage, percent, jid = p[0], p[1], str(p[2])
+            job = self._tables["jobs"].get(jid)
+            if not job or job["status"] != "running":
+                return []
+            if len(p) == 4 and job.get("worker_id") != p[3]:
+                return []
+            job.update({"stage": stage, "percent": percent, "heartbeat_at": now, "updated_at": now})
+            return [job]
+        if q.startswith("UPDATE jobs SET status = 'done'"):
+            job = self._tables["jobs"].get(str(p[0]))
+            if not job or job["status"] != "running":
+                return []
+            job.update({
+                "status": "done",
+                "stage": "uploading",
+                "percent": 100,
+                "heartbeat_at": now,
+                "error": None,
+                "updated_at": now,
+            })
+            return [job]
+        if q.startswith("UPDATE jobs SET status = 'failed', error = %s, heartbeat_at = now()"):
+            msg, stage, jid = p[0], p[1], str(p[2])
+            job = self._tables["jobs"].get(jid)
+            if not job:
+                return []
+            job.update({
+                "status": "failed",
+                "error": msg,
+                "heartbeat_at": now,
+                "percent": 0,
+                "stage": stage if stage is not None else job["stage"],
+                "updated_at": now,
+            })
+            return [job]
+        if q.startswith("SELECT id, stage, attempts FROM jobs WHERE status = 'running' AND heartbeat_at <"):
+            cutoff = p[0]
+            return [
+                {"id": r["id"], "stage": r["stage"], "attempts": r["attempts"]}
+                for r in self._tables["jobs"].values()
+                if r["status"] == "running" and r["heartbeat_at"] < cutoff
+            ]
+        if q.startswith("UPDATE jobs SET status = 'failed', error = %s, attempts = %s"):
+            msg, attempts, stage, jid = p[0], p[1], p[2], str(p[3])
+            job = self._tables["jobs"].get(jid)
+            if not job or job["status"] != "running":
+                return []
+            job.update({
+                "status": "failed",
+                "error": msg,
+                "attempts": attempts,
+                "percent": 0,
+                "stage": stage if stage is not None else job["stage"],
+                "heartbeat_at": now,
+                "updated_at": now,
+            })
+            return [job]
+        if q.startswith("UPDATE jobs SET status = 'queued', stage = 'queued'"):
+            attempts, err, jid = p[0], p[1], str(p[2])
+            job = self._tables["jobs"].get(jid)
+            if not job or job["status"] != "running":
+                return []
+            job.update({
+                "status": "queued",
+                "stage": "queued",
+                "percent": 0,
+                "worker_id": None,
+                "attempts": attempts,
+                "heartbeat_at": now,
+                "error": err,
+                "updated_at": now,
+            })
+            return [job]
+        if q.startswith("SELECT id FROM jobs WHERE asset_id = %s AND status IN ('queued', 'running')"):
+            return [
+                {"id": r["id"]}
+                for r in self._tables["jobs"].values()
+                if r["asset_id"] == str(p[0]) and r["status"] in ("queued", "running")
+            ]
+        if q.startswith("SELECT * FROM jobs WHERE id ="):
+            r = self._tables["jobs"].get(str(p[0]))
+            return [r] if r else []
+        if q.startswith("SELECT id FROM jobs WHERE asset_id = %s AND status = 'done'"):
+            return [
+                {"id": r["id"]}
+                for r in self._tables["jobs"].values()
+                if r["asset_id"] == str(p[0]) and r["status"] == "done"
+            ][:1]
+        if q.startswith("SELECT stage, percent FROM jobs WHERE id = %s AND status = 'running'"):
+            r = self._tables["jobs"].get(str(p[0]))
+            return [{"stage": r["stage"], "percent": r["percent"]}] if (r and r["status"] == "running") else []
+        if q.startswith("UPDATE jobs SET stage_times = COALESCE(stage_times"):
+            patch, jid = dict(p[0]), str(p[1])
+            job = self._tables["jobs"].get(jid)
+            if job:
+                job["stage_times"] = {**(job.get("stage_times") or {}), **patch}
+                job["updated_at"] = now
+            return []
+        if q.startswith("UPDATE jobs SET input_width ="):
+            w, h, jid = p[0], p[1], str(p[2])
+            job = self._tables["jobs"].get(jid)
+            if job:
+                job["input_width"] = w
+                job["input_height"] = h
+                job["updated_at"] = now
+            return []
+        if q.startswith("UPDATE jobs SET peak_gpu_mb ="):
+            peak, times, jid = p[0], dict(p[1]), str(p[2])
+            job = self._tables["jobs"].get(jid)
+            if job:
+                job["peak_gpu_mb"] = peak
+                job["stage_times"] = times
+                job["updated_at"] = now
+            return []
+
+        # VERSIONS
+        if q.startswith("INSERT INTO versions "):
+            vid, aid, uid, material, glb_key, note = p
+            row = {
+                "id": str(vid),
+                "asset_id": str(aid),
+                "user_id": str(uid) if uid else None,
+                "material": dict(material),
+                "glb_key": glb_key,
+                "note": note,
+                "created_at": now,
+            }
+            self._tables["versions"][row["id"]] = row
+            return []
+        if q.startswith("SELECT * FROM versions WHERE id ="):
+            r = self._tables["versions"].get(str(p[0]))
+            return [r] if r else []
+
+        raise NotImplementedError(f"InMemoryPgPool does not implement SQL: {re.sub(r'\\s+', ' ', q)}")
+
+
+class _InMemoryConnection:
+    def __init__(self, tables: dict[str, dict[str, dict]]):
+        self._tables = tables
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def cursor(self):
+        return _InMemoryCursor(self._tables)
+
+    def commit(self):
+        pass
+
+
+class InMemoryPgPool:
+    """Test double matching psycopg_pool.ConnectionPool when TEST_DATABASE_URL is unset."""
+
+    def __init__(self):
+        self.tables: dict[str, dict[str, dict]] = {
+            "users": {},
+            "projects": {},
+            "assets": {},
+            "jobs": {},
+            "versions": {},
+        }
+
+    @contextmanager
+    def connection(self):
+        yield _InMemoryConnection(self.tables)
+
+
+@pytest.fixture
+def pg_pool():
+    test_url = os.environ.get("TEST_DATABASE_URL", "").strip()
+    if test_url:
+        from app.db import create_pool
+
+        pool = create_pool(test_url)
+        migration = Path(__file__).resolve().parents[1] / "migrations" / "0001_init.sql"
+        with pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(migration.read_text(encoding="utf-8"))
+                cur.execute("TRUNCATE users, projects, assets, jobs, versions CASCADE")
+            conn.commit()
+        try:
+            yield pool
+        finally:
+            pool.close()
+    else:
+        yield InMemoryPgPool()

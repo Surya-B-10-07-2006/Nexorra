@@ -55,4 +55,4 @@ def owns(doc: dict | None, user_id: str | None) -> bool:
     owner = doc.get("user_id")
     if owner is None:
         return True
-    return user_id is not None and owner == user_id
+    return user_id is not None and str(owner) == str(user_id)

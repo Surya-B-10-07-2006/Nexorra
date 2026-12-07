@@ -8,8 +8,8 @@ import uuid
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pymongo import MongoClient
 
+from app.db import create_pool, select_database_url
 from app.errors import APIError, api_error_handler
 from app.routers import assets, auth_routes, internal, projects
 from app.services.storage import LocalStorage
@@ -38,18 +38,6 @@ def load_root_env(env_path: Path = ROOT_ENV_PATH) -> None:
             os.environ.setdefault(key, value)
 
 
-def select_mongo_uri(env: Mapping[str, str] | None = None) -> str:
-    """Return MONGODB_ATLAS_URI when DB_MODE=atlas, otherwise MONGODB_URI."""
-    source = os.environ if env is None else env
-    mode = source.get("DB_MODE", "local").strip().lower()
-    if mode == "atlas":
-        uri = source.get("MONGODB_ATLAS_URI", "").strip()
-        if not uri:
-            raise RuntimeError("MONGODB_ATLAS_URI must be set when DB_MODE=atlas")
-        return uri
-    return source.get("MONGODB_URI", "mongodb://127.0.0.1:27017/nexorra").strip()
-
-
 def validate_secrets(env: Mapping[str, str] | None = None) -> None:
     """Fail fast on startup if JWT_SECRET or WORKER_TOKEN is missing or shorter than 32 chars."""
     source = os.environ if env is None else env
@@ -63,19 +51,21 @@ def create_app(db=None, storage=None) -> FastAPI:
     load_root_env()
     validate_secrets()
 
-    client: MongoClient | None = None
+    pool = None
     if db is None:
-        uri = select_mongo_uri()
-        client = MongoClient(uri)
-        db = client["nexorra"]
+        database_url = select_database_url()
+        pool = create_pool(database_url, open_pool=False)
+        db = pool
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        if pool is not None:
+            pool.open(wait=True)
         try:
             yield
         finally:
-            if client is not None:
-                client.close()
+            if pool is not None:
+                pool.close()
 
     app = FastAPI(title="Nexorra", lifespan=lifespan)
     cors_origins = [
@@ -116,7 +106,7 @@ def create_app(db=None, storage=None) -> FastAPI:
 
     @app.get("/health")
     def health():
-        return {"ok": True, "db_mode": os.environ.get("DB_MODE", "local").strip().lower()}
+        return {"ok": True, "db": "postgres"}
 
     return app
 

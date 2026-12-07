@@ -2,7 +2,6 @@ import io
 import sys
 from pathlib import Path
 
-import mongomock
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -22,9 +21,8 @@ def _image_bytes(w: int, h: int, fmt: str = "PNG") -> bytes:
     return buf.getvalue()
 
 
-def _authed_project(tmp_path):
-    db = mongomock.MongoClient()["nexorra_uploads_test"]
-    app = create_app(db=db, storage=LocalStorage(str(tmp_path)))
+def _authed_project(tmp_path, pg_pool):
+    app = create_app(db=pg_pool, storage=LocalStorage(str(tmp_path)))
     client = TestClient(app)
     res = client.post("/auth/signup", json={"name": "Tester", "email": "t@nexorra.local", "password": "Password123!"})
     token = res.json()["token"]
@@ -33,8 +31,8 @@ def _authed_project(tmp_path):
     return client, headers, pid
 
 
-def test_480x639_accepted_and_preprocessed_to_512(tmp_path):
-    client, headers, pid = _authed_project(tmp_path)
+def test_480x639_accepted_and_preprocessed_to_512(tmp_path, pg_pool):
+    client, headers, pid = _authed_project(tmp_path, pg_pool)
     jpg_bytes = _image_bytes(480, 639, "JPEG")
     res = client.post(
         f"/projects/{pid}/assets",
@@ -55,8 +53,8 @@ def test_480x639_accepted_and_preprocessed_to_512(tmp_path):
         assert out_img.mode == "RGB"
 
 
-def test_200x200_accepted_with_warning(tmp_path):
-    client, headers, pid = _authed_project(tmp_path)
+def test_200x200_accepted_with_warning(tmp_path, pg_pool):
+    client, headers, pid = _authed_project(tmp_path, pg_pool)
     webp_bytes = _image_bytes(200, 200, "WEBP")
     res = client.post(
         f"/projects/{pid}/assets",
@@ -68,8 +66,8 @@ def test_200x200_accepted_with_warning(tmp_path):
     assert any("Low resolution: 200×200" in tip for tip in asset["scores"]["tips"])
 
 
-def test_100x100_rejected(tmp_path):
-    client, headers, pid = _authed_project(tmp_path)
+def test_100x100_rejected(tmp_path, pg_pool):
+    client, headers, pid = _authed_project(tmp_path, pg_pool)
     png_bytes = _image_bytes(100, 100, "PNG")
     res = client.post(
         f"/projects/{pid}/assets",
@@ -81,8 +79,8 @@ def test_100x100_rejected(tmp_path):
     assert "128 px" in res.json()["error"]["message"]
 
 
-def test_corrupt_file_rejected(tmp_path):
-    client, headers, pid = _authed_project(tmp_path)
+def test_corrupt_file_rejected(tmp_path, pg_pool):
+    client, headers, pid = _authed_project(tmp_path, pg_pool)
     res = client.post(
         f"/projects/{pid}/assets",
         headers=headers,

@@ -1,11 +1,11 @@
 import sys
 from datetime import timedelta
 from pathlib import Path
+import uuid
 
-import mongomock
-import pytest
-from bson import ObjectId
 from fastapi.testclient import TestClient
+from psycopg.types.json import Jsonb
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "worker")]
@@ -15,17 +15,26 @@ from app.services.job_queue import claim_job, complete_job, enqueue, fail_job, h
 from app.services.storage import LocalStorage
 from nexorra_worker import run_job
 
+ASSET_ID = "11111111-1111-4111-8111-111111111111"
+
 
 @pytest.fixture
-def db():
-    client = mongomock.MongoClient()
-    database = client["nexorra"]
-    database.assets.insert_one({"_id": "asset-1", "label_locked": False, "label": "mug", "input_key": "inputs/a.png"})
-    return database
+def db(pg_pool):
+    with pg_pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO assets (id, name, status, source_filenames, input_key, label, label_locked)
+                VALUES (%s, %s, 'uploaded', %s, %s, %s, false)
+                """,
+                (ASSET_ID, "mug.png", Jsonb(["mug.png"]), "inputs/a.png", "mug"),
+            )
+        conn.commit()
+    return pg_pool
 
 
 def test_claim_is_atomic_and_sets_running(db):
-    enqueue(db, "asset-1")
+    enqueue(db, ASSET_ID)
     job = claim_job(db, "worker-a")
     assert job["status"] == "running"
     assert job["worker_id"] == "worker-a"
@@ -34,48 +43,61 @@ def test_claim_is_atomic_and_sets_running(db):
 
 
 def test_heartbeat_updates_stage_and_percent(db):
-    queued = enqueue(db, "asset-1")
+    queued = enqueue(db, ASSET_ID)
     running = claim_job(db, "worker-a")
-    updated = heartbeat(db, running["_id"], "generating", 70, "worker-a")
+    updated = heartbeat(db, running["id"], "generating", 70, "worker-a")
     assert updated["stage"] == "generating"
     assert updated["percent"] == 70
     assert updated["status"] == "running"
-    assert updated["_id"] == queued["_id"]
+    assert updated["id"] == queued["id"]
+
+
+def _backdate_heartbeat(db, job_id, seconds: int = 400):
+    if hasattr(db, "tables"):
+        db.tables["jobs"][str(job_id)]["heartbeat_at"] = now() - timedelta(seconds=seconds)
+    else:
+        with db.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE jobs SET heartbeat_at = %s WHERE id = %s",
+                    (now() - timedelta(seconds=seconds), str(job_id)),
+                )
+            conn.commit()
 
 
 def test_stale_recovery_requeues_then_fails(db):
-    job = enqueue(db, "asset-1")
+    job = enqueue(db, ASSET_ID)
     claim_job(db, "worker-a")
-    db.jobs.update_one({"_id": job["_id"]}, {"$set": {"heartbeat": now() - timedelta(seconds=400), "retries": 0}})
+    _backdate_heartbeat(db, job["id"], 400)
     first = recover_stale(db)
     assert first[0]["status"] == "queued"
-    assert first[0]["retries"] == 1
+    assert first[0]["attempts"] == 1
 
     claim_job(db, "worker-b")
-    db.jobs.update_one({"_id": job["_id"]}, {"$set": {"heartbeat": now() - timedelta(seconds=400)}})
+    _backdate_heartbeat(db, job["id"], 400)
     second = recover_stale(db)
     assert second[0]["status"] == "queued"
-    assert second[0]["retries"] == 2
+    assert second[0]["attempts"] == 2
 
     claim_job(db, "worker-c")
-    db.jobs.update_one({"_id": job["_id"]}, {"$set": {"heartbeat": now() - timedelta(seconds=400)}})
+    _backdate_heartbeat(db, job["id"], 400)
     third = recover_stale(db)
     assert third[0]["status"] == "failed"
     assert "timed out" in third[0]["error"]
-    assert third[0]["retries"] == 3
+    assert third[0]["attempts"] == 3
 
 
 def test_complete_and_fail_transitions(db):
-    job = enqueue(db, "asset-1")
+    job = enqueue(db, ASSET_ID)
     claim_job(db, "worker-a")
-    done = complete_job(db, job["_id"])
+    done = complete_job(db, job["id"])
     assert done["status"] == "done"
     assert done["percent"] == 100
-    assert complete_job(db, job["_id"]) is None
+    assert complete_job(db, job["id"]) is None
 
-    other = enqueue(db, "asset-1")
+    other = enqueue(db, ASSET_ID)
     claim_job(db, "worker-a")
-    failed = fail_job(db, other["_id"], "TripoSR crashed", stage="generating")
+    failed = fail_job(db, other["id"], "TripoSR crashed", stage="generating")
     assert failed["status"] == "failed"
     assert failed["stage"] == "generating"
     assert failed["error"] == "TripoSR crashed"
@@ -86,7 +108,7 @@ def test_generate_returns_job_id_and_serves_glb(tmp_path, db):
     storage.put("inputs/a.png", b"\x89PNG\r\n")
     app = create_app(db=db, storage=storage)
     client = TestClient(app)
-    created = client.post("/assets/asset-1/generate")
+    created = client.post(f"/assets/{ASSET_ID}/generate")
     assert created.status_code == 200
     job_id = created.json()["job_id"]
     view = client.get(f"/jobs/{job_id}")
@@ -94,27 +116,30 @@ def test_generate_returns_job_id_and_serves_glb(tmp_path, db):
     assert view.json()["status"] == "queued"
     assert view.json()["percent"] == 0
 
-    blocked = client.get("/assets/asset-1/model")
+    blocked = client.get(f"/assets/{ASSET_ID}/model")
     assert blocked.status_code == 409
     assert blocked.json()["error"]["code"] == "NOT_READY"
 
-    oid = ObjectId(job_id)
+    jid = str(uuid.UUID(job_id))
     claim_job(db, "mock")
-    job = db.jobs.find_one({"_id": oid})
+    with db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM jobs WHERE id = %s", (jid,))
+            job = cur.fetchone()
     uploaded = {}
 
     def upload(name, data):
         uploaded[name] = data
-        storage.put(f"assets/asset-1/outputs/{name}", data)
+        storage.put(f"assets/{ASSET_ID}/outputs/{name}", data)
 
     run_job(db, job, b"\x89PNG\r\n", upload, tmp_path / "work", pipeline="mock")
     assert set(uploaded) == {"mask.png", "model.glb", "model.obj", "model.stl", "confidence.bin"}
     finished = client.get(f"/jobs/{job_id}").json()
     assert finished["status"] == "done"
     assert finished["stage"] == "uploading"
-    body = client.get("/assets/asset-1/model")
+    body = client.get(f"/assets/{ASSET_ID}/model")
     assert body.status_code == 200
     assert body.content.startswith(b"glTF")
-    conf = client.get("/assets/asset-1/confidence")
+    conf = client.get(f"/assets/{ASSET_ID}/confidence")
     assert conf.status_code == 200
     assert len(conf.content) == 12

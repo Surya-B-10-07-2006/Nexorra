@@ -1,9 +1,8 @@
 import io
 import sys
 from pathlib import Path
+import uuid
 
-import mongomock
-from bson import ObjectId
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -12,7 +11,8 @@ WORKER_DIR = ROOT / "worker"
 if str(WORKER_DIR) not in sys.path:
     sys.path.insert(0, str(WORKER_DIR))
 
-from app.main import create_app, select_mongo_uri
+from app.db import select_database_url
+from app.main import create_app
 from app.services.job_queue import claim_job
 from app.services.storage import LocalStorage
 from nexorra_worker import run_job
@@ -24,27 +24,25 @@ def _jpg_bytes(w: int, h: int) -> bytes:
     return buf.getvalue()
 
 
-def test_e2e_atlas_mode_with_mock_worker_and_exports(tmp_path, monkeypatch):
-    monkeypatch.setenv("DB_MODE", "atlas")
-    monkeypatch.setenv("MONGODB_ATLAS_URI", "mongodb+srv://user:pass@cluster.example.net/nexorra")
-    assert select_mongo_uri() == "mongodb+srv://user:pass@cluster.example.net/nexorra"
+def test_e2e_postgres_mode_with_mock_worker_and_exports(tmp_path, monkeypatch, pg_pool):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://postgres.proj:pw@aws-0-us-east-1.pooler.supabase.com:6543/postgres")
+    assert select_database_url().startswith("postgresql://")
 
-    db = mongomock.MongoClient()["nexorra"]
     storage = LocalStorage(str(tmp_path))
-    app = create_app(db=db, storage=storage)
+    app = create_app(db=pg_pool, storage=storage)
     client = TestClient(app)
 
     health = client.get("/health")
     assert health.status_code == 200
-    assert health.json() == {"ok": True, "db_mode": "atlas"}
+    assert health.json() == {"ok": True, "db": "postgres"}
 
     token = client.post(
         "/auth/signup",
-        json={"name": "Atlas E2E", "email": "atlas@nexorra.local", "password": "Password123!"},
+        json={"name": "Supabase E2E", "email": "supabase@nexorra.local", "password": "Password123!"},
     ).json()["token"]
     headers = {"Authorization": f"Bearer {token}"}
 
-    pid = client.post("/projects", json={"name": "Atlas Project"}, headers=headers).json()["id"]
+    pid = client.post("/projects", json={"name": "Supabase Project"}, headers=headers).json()["id"]
     upload_res = client.post(
         f"/projects/{pid}/assets",
         headers=headers,
@@ -54,13 +52,18 @@ def test_e2e_atlas_mode_with_mock_worker_and_exports(tmp_path, monkeypatch):
     asset_id = upload_res.json()["assets"][0]["id"]
 
     job_id = client.post(f"/assets/{asset_id}/generate", headers=headers).json()["job_id"]
-    claimed = claim_job(db, "mock-atlas")
-    assert str(claimed["_id"]) == job_id
+    claimed = claim_job(pg_pool, "mock-supabase")
+    assert str(claimed["id"]) == job_id
 
     def upload(name: str, data: bytes):
         storage.put(f"assets/{asset_id}/outputs/{name}", data)
 
-    run_job(db, db.jobs.find_one({"_id": ObjectId(job_id)}), _jpg_bytes(480, 639), upload, tmp_path / "work", pipeline="mock")
+    jid = str(uuid.UUID(job_id))
+    with pg_pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM jobs WHERE id = %s", (jid,))
+            job = cur.fetchone()
+    run_job(pg_pool, job, _jpg_bytes(480, 639), upload, tmp_path / "work", pipeline="mock")
 
     job_view = client.get(f"/jobs/{job_id}", headers=headers).json()
     assert job_view["status"] == "done"
