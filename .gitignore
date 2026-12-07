@@ -1,4 +1,3 @@
-@'
 # Secrets
 .env
 .env.*
@@ -24,6 +23,7 @@ dist/
 
 # Local data and model outputs
 storage/
+backend/storage/
 *.glb
 *.obj
 *.stl
@@ -42,4 +42,3 @@ checkpoints/
 Thumbs.db
 .vscode/
 .idea/
-'@ | Set-Content -Path .gitignore -Encoding utf8
