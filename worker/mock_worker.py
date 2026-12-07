@@ -9,8 +9,7 @@ BACKEND_DIR = ROOT / "backend"
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from pymongo import MongoClient
-
+from app.db import create_pool, select_database_url
 from nexorra_worker import poll_forever
 
 
@@ -28,11 +27,21 @@ def _load_root_env() -> None:
 
 def main():
     _load_root_env()
-    uri = os.environ["MONGODB_URI"]
+    database_url = select_database_url()
     backend = os.environ.get("BACKEND_URL", "http://127.0.0.1:8000")
     token = os.environ["WORKER_TOKEN"]
-    db = MongoClient(uri)["nexorra"]
-    poll_forever(db, os.environ.get("WORKER_ID", "mock"), backend, token, pipeline="mock", once=os.environ.get("MOCK_ONCE") == "1")
+    pool = create_pool(database_url)
+    try:
+        poll_forever(
+            pool,
+            os.environ.get("WORKER_ID", "mock"),
+            backend,
+            token,
+            pipeline="mock",
+            once=os.environ.get("MOCK_ONCE") == "1",
+        )
+    finally:
+        pool.close()
 
 
 if __name__ == "__main__":

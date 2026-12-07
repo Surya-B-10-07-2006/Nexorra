@@ -23,7 +23,7 @@ def code(source: str):
 
 md(
     "# Nexorra GPU worker\n\n"
-    "Run this on a Colab T4. It installs the reconstruction stack, reads secrets, and polls the jobs collection.\n"
+    "Run this on a Colab T4. It installs the reconstruction stack, reads secrets, and polls the jobs table.\n"
     "The API never runs these models.\n"
 )
 
@@ -36,7 +36,7 @@ def sh(cmd):
 
 if importlib.util.find_spec("torch") is None:
     sh("pip install -q torch==2.4.1 --index-url https://download.pytorch.org/whl/cu121")
-sh("pip install -q rembg==2.0.57 open_clip_torch==2.26.1 trimesh==4.5.1 pymongo pillow")
+sh("pip install -q rembg==2.0.57 open_clip_torch==2.26.1 trimesh==4.5.1 'psycopg[binary,pool]' pillow")
 sh("pip install -q git+https://github.com/VAST-AI-Research/TripoSR.git@d26c50a")
 print("deps ready", importlib.util.find_spec("torch") is not None)
 """
@@ -58,7 +58,7 @@ def secret(name, prompt):
     os.environ[name] = value
     return value
 
-os.environ["MONGODB_URI"] = secret("MONGODB_ATLAS_URI", "MONGODB_ATLAS_URI (mongodb+srv://...): ")
+secret("DATABASE_URL", "DATABASE_URL (Supabase pooler postgresql://...): ")
 secret("BACKEND_URL", "BACKEND_URL (tunnel URL, e.g. https://...trycloudflare.com): ")
 secret("WORKER_TOKEN", "WORKER_TOKEN: ")
 os.environ["WORKER_ID"] = "colab-t4"

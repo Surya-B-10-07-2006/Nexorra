@@ -1,4 +1,4 @@
-"""Colab GPU worker. Claims Mongo jobs and runs rembg → OpenCLIP → TripoSR → confidence → upload.
+"""Colab GPU worker. Claims Postgres jobs and runs rembg → OpenCLIP → TripoSR → confidence → upload.
 
 The API process never imports these models. This file does, and only inside the stage functions.
 """
@@ -15,6 +15,9 @@ import traceback
 import urllib.request
 from pathlib import Path
 
+from psycopg.types.json import Jsonb
+
+from app.db import create_pool, select_database_url
 from app.services.job_queue import claim_job, complete_job, fail_job, heartbeat, recover_stale
 from app.services.job_state import STAGE_PERCENT
 
@@ -160,8 +163,12 @@ def vertex_count_from_obj(obj: bytes) -> int:
 def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gpu") -> None:
     import time
 
-    job_id = job["_id"]
-    asset = db.assets.find_one({"_id": job["asset_id"]}) or {}
+    job_id = str(job["id"])
+    asset_id = str(job["asset_id"])
+    with db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM assets WHERE id = %s", (asset_id,))
+            asset = cur.fetchone() or {}
     work.mkdir(parents=True, exist_ok=True)
     ckpt = checkpoint_root(job_id)
     times: dict[str, float] = {}
@@ -176,7 +183,29 @@ def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gp
 
     def finish(stage: str, start: float):
         times[stage] = round(time.perf_counter() - start, 3)
-        db.jobs.update_one({"_id": job_id}, {"$set": {f"stage_times.{stage}": times[stage]}})
+        with db.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE jobs
+                    SET stage_times = COALESCE(stage_times, '{}'::jsonb) || %s::jsonb,
+                        updated_at = now()
+                    WHERE id = %s
+                    """,
+                    (Jsonb({stage: times[stage]}), job_id),
+                )
+            conn.commit()
+
+    def _save_input_dims(meta: dict):
+        orig = meta.get("original_size") or []
+        if len(orig) == 2:
+            with db.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE jobs SET input_width = %s, input_height = %s, updated_at = now() WHERE id = %s",
+                        (int(orig[0]), int(orig[1]), job_id),
+                    )
+                conn.commit()
 
     try:
         start = timed("removing_background")
@@ -184,11 +213,11 @@ def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gp
         if mask is None:
             if pipeline == "gpu":
                 mask, meta = preprocess_image(image, remove_bg=True)
-                db.jobs.update_one({"_id": job_id}, {"$set": meta})
+                _save_input_dims(meta)
             else:
                 try:
                     mask, meta = preprocess_image(image, remove_bg=False)
-                    db.jobs.update_one({"_id": job_id}, {"$set": meta})
+                    _save_input_dims(meta)
                 except Exception:
                     mask = image
             _save_checkpoint(ckpt, "mask.png", mask)
@@ -201,7 +230,13 @@ def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gp
                 label, score = stage_recognizing(image)
             else:
                 label, score = asset.get("label") or "object", 0.5
-            db.assets.update_one({"_id": job["asset_id"]}, {"$set": {"label": label, "label_confidence": score}})
+            with db.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE assets SET label = %s, label_confidence = %s, updated_at = now() WHERE id = %s",
+                        (label, float(score), asset_id),
+                    )
+                conn.commit()
             _save_checkpoint(ckpt, "label.txt", f"{label}\n{score}".encode())
         finish("recognizing", start)
 
@@ -242,7 +277,13 @@ def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gp
                 peak = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
         except Exception:
             peak = None
-        db.jobs.update_one({"_id": job_id}, {"$set": {"peak_gpu_mb": peak, "stage_times": times}})
+        with db.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE jobs SET peak_gpu_mb = %s, stage_times = %s, updated_at = now() WHERE id = %s",
+                    (peak, Jsonb(times), job_id),
+                )
+            conn.commit()
         finish("uploading", start)
         complete_job(db, job_id)
     except Exception as exc:
@@ -271,11 +312,15 @@ def _http_download(backend: str, token: str, asset_id: str) -> bytes:
 
 
 def _beat_loop(db, job_id, worker_id, stop: threading.Event):
+    jid = str(job_id)
     while not stop.wait(HEARTBEAT_SECONDS):
-        current = db.jobs.find_one({"_id": job_id, "status": "running"})
+        with db.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT stage, percent FROM jobs WHERE id = %s AND status = 'running'", (jid,))
+                current = cur.fetchone()
         if not current:
             return
-        heartbeat(db, job_id, current.get("stage") or "removing_background", int(current.get("percent") or 1), worker_id)
+        heartbeat(db, jid, current.get("stage") or "removing_background", int(current.get("percent") or 1), worker_id)
 
 
 def poll_forever(db, worker_id: str, backend: str, token: str, pipeline: str = "gpu", once: bool = False):
@@ -287,23 +332,25 @@ def poll_forever(db, worker_id: str, backend: str, token: str, pipeline: str = "
                 return
             time.sleep(3)
             continue
+        job_id = str(job["id"])
+        asset_id = str(job["asset_id"])
         stop = threading.Event()
-        thread = threading.Thread(target=_beat_loop, args=(db, job["_id"], worker_id, stop), daemon=True)
+        thread = threading.Thread(target=_beat_loop, args=(db, job_id, worker_id, stop), daemon=True)
         thread.start()
         try:
-            image = _http_download(backend, token, job["asset_id"])
+            image = _http_download(backend, token, asset_id)
 
-            def upload(name: str, data: bytes, asset_id=job["asset_id"]):
-                _http_upload(backend, token, asset_id, name, data)
+            def upload(name: str, data: bytes, aid=asset_id):
+                _http_upload(backend, token, aid, name, data)
 
-            run_job(db, job, image, upload, Path(tempfile.gettempdir()) / "nexorra" / str(job["_id"]), pipeline=pipeline)
+            run_job(db, job, image, upload, Path(tempfile.gettempdir()) / "nexorra" / job_id, pipeline=pipeline)
         except Exception as exc:
             if _oom(exc):
                 _empty_cache()
                 message = "GPU ran out of memory while fetching or uploading. Retry with a smaller photo."
             else:
                 message = f"{type(exc).__name__}: {exc}"
-            fail_job(db, job["_id"], message)
+            fail_job(db, job_id, message)
         finally:
             stop.set()
         if once:
@@ -311,14 +358,15 @@ def poll_forever(db, worker_id: str, backend: str, token: str, pipeline: str = "
 
 
 def main():
-    from pymongo import MongoClient
-
-    uri = os.environ["MONGODB_URI"]
+    database_url = select_database_url()
     backend = os.environ["BACKEND_URL"]
     token = os.environ["WORKER_TOKEN"]
     worker_id = os.environ.get("WORKER_ID", "colab-t4")
-    db = MongoClient(uri)["nexorra"]
-    poll_forever(db, worker_id, backend, token, pipeline=os.environ.get("NEXORRA_PIPELINE", "gpu"))
+    pool = create_pool(database_url)
+    try:
+        poll_forever(pool, worker_id, backend, token, pipeline=os.environ.get("NEXORRA_PIPELINE", "gpu"))
+    finally:
+        pool.close()
 
 
 if __name__ == "__main__":
