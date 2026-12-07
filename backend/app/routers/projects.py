@@ -1,6 +1,8 @@
+import io
 import uuid
 
 from fastapi import APIRouter, File, Request, UploadFile
+from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, Field
 
 from app.errors import APIError
@@ -17,34 +19,30 @@ class LabelBody(BaseModel):
     label: str = Field(min_length=1, max_length=48)
 
 
-def _png_or_jpg(data: bytes) -> bool:
-    png = len(data) > 8 and data[:4] == b"\x89PNG"
-    jpg = len(data) > 3 and data[:3] == b"\xff\xd8\xff"
-    return png or jpg
+SUPPORTED_FORMATS = {"PNG", "JPEG", "WEBP"}
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+MIN_SIDE_PX = 128
+MAX_SIDE_PX = 8000
 
 
-def _size(data: bytes) -> tuple[int, int]:
-    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
-        return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
-    if data[:2] == b"\xff\xd8":
-        i = 2
-        while i + 8 < len(data):
-            if data[i] != 0xFF:
-                break
-            marker = data[i + 1]
-            if marker in {0xC0, 0xC1, 0xC2}:
-                h = int.from_bytes(data[i + 5 : i + 7], "big")
-                w = int.from_bytes(data[i + 7 : i + 9], "big")
-                return w, h
-            length = int.from_bytes(data[i + 2 : i + 4], "big")
-            i += 2 + length
-    return 0, 0
+def _inspect_image(data: bytes) -> tuple[int, int] | None:
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            if img.format not in SUPPORTED_FORMATS:
+                return None
+            img.load()
+            return img.size
+    except (UnidentifiedImageError, OSError, ValueError):
+        return None
 
 
 def quality_for(data: bytes, width: int, height: int) -> dict:
-    resolution = min(100, min(width, height) // 20)
+    short_side = min(width, height)
+    resolution = min(100, int(short_side / 512 * 65)) if short_side < 512 else min(100, short_side // 20)
     tips = []
-    if min(width, height) < 1024:
+    if short_side < 512:
+        tips.append(f"Low resolution: {width}×{height}, results may be less detailed")
+    elif short_side < 1024:
         tips.append("A higher-resolution shot will help surface detail.")
     if not tips:
         tips.append("Bytes and size look usable. A second angle still helps unseen sides.")
@@ -93,13 +91,18 @@ async def upload_assets(project_id: str, request: Request, files: list[UploadFil
     blobs = []
     for upload in files:
         data = await upload.read()
-        if len(data) > 10 * 1024 * 1024:
-            raise APIError(400, "UPLOAD_SIZE", f"{upload.filename} is over 10 MB. Nothing was saved.")
-        if not _png_or_jpg(data):
-            raise APIError(400, "UPLOAD_TYPE", f"{upload.filename} is not a PNG or JPG. Nothing was saved.")
-        width, height = _size(data)
-        if width < 512 or height < 512:
-            raise APIError(400, "UPLOAD_RES", f"{upload.filename} must be at least 512 px. Nothing was saved.")
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise APIError(400, "UPLOAD_SIZE", f"{upload.filename} is over 25 MB. Nothing was saved.")
+        dims = _inspect_image(data)
+        if dims is None:
+            raise APIError(400, "UPLOAD_TYPE", f"{upload.filename} is not a valid PNG, JPG, or WEBP image. Nothing was saved.")
+        width, height = dims
+        if min(width, height) < MIN_SIDE_PX or max(width, height) > MAX_SIDE_PX:
+            raise APIError(
+                400,
+                "UPLOAD_RES",
+                f"{upload.filename} is {width}×{height}. Shorter side must be at least 128 px and longer side at most 8000 px. Nothing was saved.",
+            )
         blobs.append((upload.filename or "photo", data, width, height))
     for name, data, width, height in blobs:
         asset_id = uuid.uuid4().hex

@@ -123,7 +123,7 @@ function NewPage() {
         <div className="grid gap-6">
           <div>
             <h1 className="text-3xl text-fg">{project.name}</h1>
-            <p className="text-muted">PNG or JPG, 1–8 files, each at least 512 px and at most 10 MB.</p>
+            <p className="text-muted">PNG, JPG, or WEBP, 1–8 files, 128–8000 px and up to 25 MB.</p>
           </div>
           <label className="glass block cursor-pointer p-8 text-center">
             <span className="text-fg">Drop photos or tap to choose</span>
@@ -131,7 +131,7 @@ function NewPage() {
             <input
               className="sr-only"
               type="file"
-              accept="image/png,image/jpeg"
+              accept="image/png,image/jpeg,image/webp"
               multiple
               capture="environment"
               onChange={(e) => onFiles(e.target.files)}

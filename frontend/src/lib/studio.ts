@@ -222,10 +222,20 @@ export function getProject(id: string) {
   return p;
 }
 
-function pngOrJpg(bytes: Uint8Array) {
+function supportedImage(bytes: Uint8Array) {
   const png = bytes.length > 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
   const jpg = bytes.length > 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-  return png || jpg;
+  const webp =
+    bytes.length > 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50;
+  return png || jpg || webp;
 }
 
 export async function analyzeFiles(files: File[]): Promise<{ ok: Prepared[]; error?: ReturnType<typeof err> }> {
@@ -234,19 +244,27 @@ export async function analyzeFiles(files: File[]): Promise<{ ok: Prepared[]; err
   }
   const prepared: Prepared[] = [];
   for (const file of files) {
-    if (file.size > 10 * 1024 * 1024) {
-      return { ok: [], error: err("UPLOAD_SIZE", `${file.name} is over 10 MB. Remove it and try again. Nothing was saved.`) };
+    if (file.size > 25 * 1024 * 1024) {
+      return { ok: [], error: err("UPLOAD_SIZE", `${file.name} is over 25 MB. Remove it and try again. Nothing was saved.`) };
     }
     const buf = new Uint8Array(await file.arrayBuffer());
-    if (!pngOrJpg(buf)) {
-      return { ok: [], error: err("UPLOAD_TYPE", `${file.name} is not a PNG or JPG (checked file bytes). Nothing was saved.`) };
+    if (!supportedImage(buf)) {
+      return { ok: [], error: err("UPLOAD_TYPE", `${file.name} is not a PNG, JPG, or WEBP (checked file bytes). Nothing was saved.`) };
     }
     const dataUrl = await blobToDataUrl(new Blob([buf], { type: file.type || "image/jpeg" }));
-    const img = await loadImage(dataUrl);
-    if (img.width < 512 || img.height < 512) {
+    let img: HTMLImageElement;
+    try {
+      img = await loadImage(dataUrl);
+    } catch {
+      return { ok: [], error: err("UPLOAD_TYPE", `${file.name} could not be decoded as an image. Nothing was saved.`) };
+    }
+    if (Math.min(img.width, img.height) < 128 || Math.max(img.width, img.height) > 8000) {
       return {
         ok: [],
-        error: err("UPLOAD_RES", `${file.name} is ${img.width}×${img.height}. Each photo must be at least 512 px. Nothing was saved.`),
+        error: err(
+          "UPLOAD_RES",
+          `${file.name} is ${img.width}×${img.height}. Shorter side must be at least 128 px and longer side at most 8000 px. Nothing was saved.`,
+        ),
       };
     }
     const scored = scoreImage(img);
@@ -538,7 +556,8 @@ function scoreImage(img: HTMLImageElement): Scores {
   const blur = clamp(Math.round((Math.min(lap, 0.08) / 0.08) * 100));
   const lighting = clamp(Math.round(100 - Math.abs(mean - 0.55) * 180));
   const glare = clamp(Math.round(100 - (hot / gray.length) * 500));
-  const resolution = clamp(Math.round(Math.min(img.width, img.height) / 20));
+  const shortSide = Math.min(img.width, img.height);
+  const resolution = clamp(shortSide < 512 ? Math.round((shortSide / 512) * 65) : Math.round(shortSide / 20));
   let border = 0;
   let mid = 0;
   let bn = 0;
@@ -562,7 +581,8 @@ function scoreImage(img: HTMLImageElement): Scores {
   if (lighting < 55) tips.push(mean < 0.4 ? "Add light. The subject is underexposed." : "Reduce light. Highlights are blowing out.");
   if (glare < 60) tips.push("Tilt slightly to kill specular glare.");
   if (framing < 50) tips.push("Fill more of the frame with the object, and keep a little margin.");
-  if (Math.min(img.width, img.height) < 1024) tips.push("A higher-resolution shot will help surface detail.");
+  if (shortSide < 512) tips.unshift(`Low resolution: ${img.width}×${img.height}, results may be less detailed`);
+  else if (shortSide < 1024) tips.push("A higher-resolution shot will help surface detail.");
   if (!tips.length) tips.push("This frame is usable. A second angle still helps unseen sides.");
   return { blur, lighting, glare, resolution: Math.min(100, resolution), framing, total, tips };
 }

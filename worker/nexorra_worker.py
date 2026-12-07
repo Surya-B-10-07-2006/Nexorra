@@ -57,10 +57,53 @@ def _empty_cache():
         return
 
 
-def stage_removing_background(image: bytes, work: Path) -> bytes:
-    from rembg import remove
+def preprocess_image(image: bytes, remove_bg: bool = True, target_size: int = 512) -> tuple[bytes, dict]:
+    """Convert to RGB, optionally remove background, crop with margin, pad square, and LANCZOS-resize."""
+    from PIL import Image
 
-    cut = remove(image)
+    with Image.open(io.BytesIO(image)) as raw:
+        orig_w, orig_h = raw.size
+        rgb = raw.convert("RGB")
+
+    if remove_bg:
+        from rembg import remove
+
+        buf = io.BytesIO()
+        rgb.save(buf, format="PNG")
+        cut_bytes = remove(buf.getvalue())
+        with Image.open(io.BytesIO(cut_bytes)) as cut:
+            rgba = cut.convert("RGBA")
+            alpha = rgba.getchannel("A")
+            bbox = alpha.getbbox()
+            if bbox:
+                x0, y0, x1, y1 = bbox
+                margin = max(4, int(max(x1 - x0, y1 - y0) * 0.05))
+                x0 = max(0, x0 - margin)
+                y0 = max(0, y0 - margin)
+                x1 = min(rgba.width, x1 + margin)
+                y1 = min(rgba.height, y1 + margin)
+                rgba = rgba.crop((x0, y0, x1, y1))
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.getchannel("A"))
+            rgb = bg
+
+    side = max(rgb.width, rgb.height)
+    square = Image.new("RGB", (side, side), (255, 255, 255))
+    square.paste(rgb, ((side - rgb.width) // 2, (side - rgb.height) // 2))
+    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
+    resized = square.resize((target_size, target_size), resample=resample)
+
+    out = io.BytesIO()
+    resized.save(out, format="PNG")
+    meta = {
+        "original_size": [orig_w, orig_h],
+        "model_input_size": [target_size, target_size],
+    }
+    return out.getvalue(), meta
+
+
+def stage_removing_background(image: bytes, work: Path) -> bytes:
+    cut, _ = preprocess_image(image, remove_bg=True)
     (work / "mask.png").write_bytes(cut)
     return cut
 
@@ -139,7 +182,15 @@ def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gp
         start = timed("removing_background")
         mask = _load_checkpoint(ckpt, "mask.png")
         if mask is None:
-            mask = stage_removing_background(image, work) if pipeline == "gpu" else image
+            if pipeline == "gpu":
+                mask, meta = preprocess_image(image, remove_bg=True)
+                db.jobs.update_one({"_id": job_id}, {"$set": meta})
+            else:
+                try:
+                    mask, meta = preprocess_image(image, remove_bg=False)
+                    db.jobs.update_one({"_id": job_id}, {"$set": meta})
+                except Exception:
+                    mask = image
             _save_checkpoint(ckpt, "mask.png", mask)
         upload("mask.png", mask)
         finish("removing_background", start)
@@ -160,7 +211,7 @@ def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gp
         stl = _load_checkpoint(ckpt, "model.stl")
         if not (glb and obj and stl):
             if pipeline == "gpu":
-                glb, obj, stl = stage_generating(image, work)
+                glb, obj, stl = stage_generating(mask, work)
             else:
                 obj = b"o nexorra\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
                 stl = b"solid nexorra\nendsolid nexorra\n"
