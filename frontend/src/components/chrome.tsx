@@ -54,9 +54,10 @@ export function Navbar({
   onMobileMenuToggle?: () => void;
   showMobileMenuButton?: boolean;
 }) {
+  const ready = useReady();
   const navigate = useNavigate();
-  const { user } = useCurrentUserState();
-  const studioUser = currentUser();
+  const { user, isPending } = useCurrentUserState();
+  const studioUser = ready ? currentUser() : null;
   const displayName =
     studioUser?.name ||
     (user?.user_metadata?.display_name as string | undefined) ||
@@ -91,7 +92,9 @@ export function Navbar({
         <div className="flex items-center gap-2 sm:gap-3">
           <ThemeToggle />
 
-          {user ? (
+          {!ready || isPending ? (
+            <div className="skel h-10 w-24 rounded-full" aria-hidden="true" />
+          ) : user ? (
             <DropdownMenu.Root>
               <DropdownMenu.Trigger asChild>
                 <button
@@ -144,7 +147,7 @@ export function Navbar({
               </DropdownMenu.Portal>
             </DropdownMenu.Root>
           ) : (
-            <Link to="/login" className="btn btn-primary min-h-10 px-4 text-sm">
+            <Link to="/login" search={{ mode: "login" }} className="btn btn-primary min-h-10 px-4 text-sm">
               Sign in
             </Link>
           )}
@@ -186,7 +189,7 @@ export function Shell({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (ready && !isPending && !user) {
-      navigate({ to: "/login" });
+      navigate({ to: "/login", search: { mode: "login" } });
     }
   }, [ready, isPending, user, navigate]);
 

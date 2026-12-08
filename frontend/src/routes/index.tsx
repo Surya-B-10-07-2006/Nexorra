@@ -16,8 +16,10 @@ import {
   UploadCloud,
 } from "lucide-react";
 import { lazy, Suspense, useState } from "react";
-import { Navbar } from "@/components/chrome";
+import { Navbar, useReady, useStudio } from "@/components/chrome";
 import { Reveal } from "@/components/reveal";
+import { useCurrentUserState } from "@/lib/auth/use-current-user";
+import { currentUser, jobOf, myProjects, projectAssets } from "@/lib/studio";
 
 const Hero3DScene = lazy(() => import("@/components/hero-3d").then((m) => ({ default: m.Hero3DScene })));
 
@@ -104,6 +106,18 @@ const TECH_STACK = [
 
 function Home() {
   const [pointer, setPointer] = useState({ x: 0, y: 0 });
+  const ready = useReady();
+  const { user, isPending } = useCurrentUserState();
+  useStudio();
+
+  const studioUser = ready ? currentUser() : null;
+  const displayName =
+    studioUser?.name ||
+    (user?.user_metadata?.display_name as string | undefined) ||
+    user?.email?.split("@")[0] ||
+    "there";
+  const recentProjects = ready && user ? myProjects().slice(0, 3) : [];
+  const authLoading = !ready || isPending;
 
   return (
     <div className="flex min-h-screen flex-col overflow-x-hidden bg-bg text-fg">
@@ -122,10 +136,19 @@ function Home() {
         >
           <div className="grid items-center gap-10 lg:grid-cols-12">
             <div className="lg:col-span-6">
-              <span className="inline-flex items-center gap-2 rounded-full border border-border bg-surface px-3 py-1 text-xs font-semibold tracking-wide text-primary shadow-[var(--shadow-sm)]">
-                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                3D Asset Generation Studio
-              </span>
+              {authLoading ? (
+                <div className="skel h-7 w-44 rounded-full" aria-hidden="true" />
+              ) : user ? (
+                <span className="inline-flex items-center gap-2 rounded-full border border-primary/30 bg-primary/10 px-3 py-1 text-xs font-semibold tracking-wide text-primary shadow-[var(--shadow-sm)]">
+                  <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                  Welcome back, {displayName}.
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-2 rounded-full border border-border bg-surface px-3 py-1 text-xs font-semibold tracking-wide text-primary shadow-[var(--shadow-sm)]">
+                  <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                  3D Asset Generation Studio
+                </span>
+              )}
               <h1 className="mt-5 text-4xl font-bold tracking-tight text-fg sm:text-5xl lg:text-6xl">
                 From Reality to 3D. From Imagination to Production.
               </h1>
@@ -134,13 +157,32 @@ function Home() {
                 a FastAPI pipeline and an asynchronous GPU worker.
               </p>
               <div className="mt-8 flex flex-wrap items-center gap-3">
-                <Link to="/login" className="btn btn-primary px-6">
-                  <span>Get started</span>
-                  <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                </Link>
-                <Link to="/dashboard" className="btn btn-ghost px-6">
-                  Open studio
-                </Link>
+                {authLoading ? (
+                  <>
+                    <div className="skel h-11 w-40 rounded-full" aria-hidden="true" />
+                    <div className="skel h-11 w-32 rounded-full" aria-hidden="true" />
+                  </>
+                ) : user ? (
+                  <>
+                    <Link to="/dashboard" className="btn btn-primary px-6">
+                      <span>Go to dashboard</span>
+                      <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                    </Link>
+                    <Link to="/new" search={{ project: "" }} className="btn btn-ghost px-6">
+                      Open studio
+                    </Link>
+                  </>
+                ) : (
+                  <>
+                    <Link to="/login" search={{ mode: "signup" }} className="btn btn-primary px-6">
+                      <span>Get started</span>
+                      <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                    </Link>
+                    <Link to="/login" search={{ mode: "login" }} className="btn btn-ghost px-6">
+                      Open studio
+                    </Link>
+                  </>
+                )}
               </div>
             </div>
 
@@ -163,6 +205,59 @@ function Home() {
             </div>
           </div>
         </section>
+
+        {/* Signed-in Recent Projects Strip */}
+        {!authLoading && user ? (
+          <section className="border-t border-border bg-surface/30 py-10">
+            <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
+              <div className="flex items-center justify-between gap-4">
+                <h2 className="text-xl font-semibold text-fg">Your recent projects</h2>
+                <Link to="/dashboard" className="inline-flex items-center gap-1 text-sm font-semibold text-primary hover:underline">
+                  <span>View all</span>
+                  <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </Link>
+              </div>
+              {recentProjects.length === 0 ? (
+                <div className="glass mt-4 flex flex-wrap items-center justify-between gap-3 p-5">
+                  <p className="text-sm text-muted">No projects yet. Upload 1 to 8 photos to start your first 3D model.</p>
+                  <Link to="/dashboard" className="btn btn-primary min-h-9 px-4 text-sm">
+                    Create project
+                  </Link>
+                </div>
+              ) : (
+                <div className="mt-4 grid gap-4 sm:grid-cols-3">
+                  {recentProjects.map((p) => {
+                    const assets = projectAssets(p.id);
+                    const job = jobOf(p.id);
+                    return (
+                      <Link
+                        key={p.id}
+                        to="/dashboard"
+                        className="glass flex items-center gap-3 p-4 transition-colors hover:border-primary/40"
+                      >
+                        <div className="h-12 w-12 shrink-0 overflow-hidden rounded-lg border border-border bg-surface-2">
+                          {assets[0]?.dataUrl ? (
+                            <img src={assets[0].dataUrl} alt={p.name} className="h-full w-full object-cover" />
+                          ) : (
+                            <div className="flex h-full w-full items-center justify-center text-muted">
+                              <Box className="h-5 w-5 opacity-60" aria-hidden="true" />
+                            </div>
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate font-semibold text-fg">{p.name}</p>
+                          <p className="text-xs text-muted">
+                            {assets.length} photo{assets.length === 1 ? "" : "s"} · {job?.status ?? "idle"}
+                          </p>
+                        </div>
+                      </Link>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </section>
+        ) : null}
 
         {/* How It Works */}
         <section className="border-t border-border bg-surface/40 py-16 lg:py-20">

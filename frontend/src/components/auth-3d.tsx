@@ -1,12 +1,14 @@
 import { Canvas, useFrame } from "@react-three/fiber";
 import { useMemo, useRef } from "react";
-import type { Group, Points } from "three";
+import * as THREE from "three";
 import { usePrefersReducedMotion } from "@/components/reveal";
 import { useTheme } from "@/lib/theme";
 
 function FloatingCluster() {
-  const groupRef = useRef<Group>(null);
-  const pointsRef = useRef<Points>(null);
+  const groupRef = useRef<THREE.Group>(null);
+  const pointsRef = useRef<THREE.Points>(null);
+  const timerRef = useRef<THREE.Timer | null>(null);
+  if (!timerRef.current) timerRef.current = new THREE.Timer();
   const reducedMotion = usePrefersReducedMotion();
   const { resolvedTheme } = useTheme();
   const accent = resolvedTheme === "dark" ? "#2dd4bf" : "#0d9488";
@@ -25,12 +27,15 @@ function FloatingCluster() {
     return arr;
   }, []);
 
-  useFrame((state, delta) => {
+  useFrame((_, delta) => {
     if (reducedMotion) return;
+    const timer = timerRef.current!;
+    timer.update();
+    const elapsed = timer.getElapsed();
     if (groupRef.current) {
       groupRef.current.rotation.y += delta * 0.25;
-      groupRef.current.rotation.x = Math.sin(state.clock.elapsedTime * 0.4) * 0.18;
-      groupRef.current.position.y = Math.sin(state.clock.elapsedTime * 0.7) * 0.08;
+      groupRef.current.rotation.x = Math.sin(elapsed * 0.4) * 0.18;
+      groupRef.current.position.y = Math.sin(elapsed * 0.7) * 0.08;
     }
     if (pointsRef.current) {
       pointsRef.current.rotation.y -= delta * 0.08;

@@ -7,7 +7,12 @@ import { formatAuthError, getSupabaseClient } from "@/lib/supabase";
 
 const Auth3DScene = lazy(() => import("@/components/auth-3d").then((m) => ({ default: m.Auth3DScene })));
 
-export const Route = createFileRoute("/login")({ component: Login });
+export const Route = createFileRoute("/login")({
+  validateSearch: (s: Record<string, unknown>) => ({
+    mode: s.mode === "signup" ? ("signup" as const) : ("login" as const),
+  }),
+  component: Login,
+});
 
 const loginSchema = z.object({
   email: z.string().trim().email("Enter a valid email address."),
@@ -32,9 +37,24 @@ function passwordStrength(pw: string): { score: number; label: string; tone: str
   return { score: 4, label: "Strong", tone: "bg-success" };
 }
 
+function isNetworkAuthError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const msg = String((err as { message?: unknown }).message ?? "").toLowerCase();
+  const name = String((err as { name?: unknown }).name ?? "").toLowerCase();
+  return (
+    name === "authretryablefetcherror" ||
+    msg.includes("failed to fetch") ||
+    msg.includes("networkerror") ||
+    msg.includes("err_name_not_resolved") ||
+    msg.includes("load failed") ||
+    msg.includes("network request failed")
+  );
+}
+
 function Login() {
   const navigate = useNavigate();
-  const [mode, setMode] = useState<"login" | "signup">("login");
+  const { mode: initialMode } = Route.useSearch();
+  const [mode, setMode] = useState<"login" | "signup">(initialMode);
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -89,7 +109,11 @@ function Login() {
           },
         });
         if (authError) {
-          setError(formatAuthError(authError));
+          setError(
+            isNetworkAuthError(authError)
+              ? "Can't reach the sign-in server. Check your internet connection or try a different network."
+              : formatAuthError(authError),
+          );
           return;
         }
         if (data.session) {
@@ -103,13 +127,23 @@ function Login() {
           password: parsed.data.password,
         });
         if (authError) {
-          setError(formatAuthError(authError));
+          setError(
+            isNetworkAuthError(authError)
+              ? "Can't reach the sign-in server. Check your internet connection or try a different network."
+              : formatAuthError(authError),
+          );
           return;
         }
         navigate({ to: "/dashboard" });
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not sign in.");
+      setError(
+        isNetworkAuthError(err)
+          ? "Can't reach the sign-in server. Check your internet connection or try a different network."
+          : err instanceof Error
+            ? err.message
+            : "Could not sign in.",
+      );
     } finally {
       setSubmitting(false);
     }
@@ -209,7 +243,7 @@ function Login() {
                       id="auth-name"
                       type="text"
                       tabIndex={mode === "signup" ? 0 : -1}
-                      className="field pl-9"
+                      className="field pl-10"
                       placeholder="Alex Mercer"
                       value={name}
                       onChange={(e) => setName(e.target.value)}
@@ -236,7 +270,7 @@ function Login() {
                     id="auth-email"
                     type="email"
                     autoComplete="email"
-                    className="field pl-9"
+                    className="field pl-10"
                     placeholder="you@example.com"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
@@ -262,7 +296,7 @@ function Login() {
                     id="auth-password"
                     type={showPassword ? "text" : "password"}
                     autoComplete={mode === "login" ? "current-password" : "new-password"}
-                    className="field pl-9 pr-10"
+                    className="field pl-10 pr-10"
                     placeholder="At least 6 characters"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
