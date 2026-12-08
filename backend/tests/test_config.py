@@ -35,6 +35,15 @@ def test_supabase_url_is_refused():
     _check_not_supabase("postgresql://postgres:pw@localhost:5432/nexorra_test")
 
 
+def test_non_test_db_name_is_refused():
+    """Confirm that a database name without 'test' is rejected before any DB call."""
+    from conftest import _check_test_db_name
+
+    with pytest.raises(RuntimeError, match="does not contain 'test'"):
+        _check_test_db_name("postgresql://postgres:pw@localhost:5432/nexorra")
+    _check_test_db_name("postgresql://postgres:pw@localhost:5432/nexorra_test")
+
+
 def test_stub_does_not_replace_existing_auth_uid(pg_pool):
     """auth.uid() must not be overwritten if it already exists (idempotency guard)."""
     import os

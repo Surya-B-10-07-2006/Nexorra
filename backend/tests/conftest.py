@@ -458,11 +458,25 @@ def _check_not_supabase(url: str) -> None:
             raise RuntimeError(msg)
 
 
+def _check_test_db_name(url: str) -> None:
+    """Refuse to run destructive test resets unless the database name contains 'test'."""
+    from urllib.parse import urlparse
+    dbname = (urlparse(url).path or "").lstrip("/").lower()
+    if "test" not in dbname:
+        msg = (
+            f"Refusing to run tests: database name '{dbname}' does not contain 'test'. "
+            "Use a throwaway database whose name contains 'test' (e.g. nexorra_test)."
+        )
+        print(msg)
+        raise RuntimeError(msg)
+
+
 @pytest.fixture
 def pg_pool():
     test_url = os.environ.get("TEST_DATABASE_URL", "").strip()
     if test_url:
         _check_not_supabase(test_url)
+        _check_test_db_name(test_url)
         from app.db import create_pool
 
         pool = create_pool(test_url)
