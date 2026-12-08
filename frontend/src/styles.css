@@ -1,6 +1,38 @@
 @import "tailwindcss";
 
 @theme {
+  --color-bg: #f8fafc;
+  --color-surface: #ffffff;
+  --color-surface-2: #f1f5f9;
+  --color-fg: #09090b;
+  --color-muted: #64748b;
+  --color-primary: #0d9488;
+  --color-primary-ink: #ffffff;
+  --color-border: #e2e8f0;
+  --color-warn: #d97706;
+  --color-danger: #dc2626;
+  --color-success: #16a34a;
+  --color-viewer-bg: #eef2f6;
+  --font-sans: "Source Sans 3", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Outfit", ui-sans-serif, system-ui, sans-serif;
+  --radius-sm: 0.5rem;
+  --radius: 0.875rem;
+  --radius-lg: 1.25rem;
+  --radius-full: 9999px;
+}
+
+:root {
+  --shadow-sm: 0 1px 2px 0 rgb(9 9 11 / 0.05);
+  --shadow-md: 0 4px 12px -2px rgb(9 9 11 / 0.08), 0 2px 4px -2px rgb(9 9 11 / 0.04);
+  --shadow-lg: 0 12px 32px -4px rgb(9 9 11 / 0.12), 0 4px 8px -4px rgb(9 9 11 / 0.06);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --duration-fast: 150ms;
+  --duration-normal: 250ms;
+  --duration-slow: 400ms;
+}
+
+:root.dark {
   --color-bg: #09090b;
   --color-surface: #141418;
   --color-surface-2: #1c1c22;
@@ -11,13 +43,38 @@
   --color-border: #2a2a32;
   --color-warn: #f59e0b;
   --color-danger: #f87171;
-  --font-sans: "Source Sans 3", ui-sans-serif, system-ui, sans-serif;
-  --font-display: "Outfit", ui-sans-serif, system-ui, sans-serif;
-  --radius: 0.875rem;
+  --color-success: #4ade80;
+  --color-viewer-bg: #0e0e12;
+  --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.35);
+  --shadow-md: 0 4px 14px -2px rgb(0 0 0 / 0.5), 0 2px 6px -2px rgb(0 0 0 / 0.35);
+  --shadow-lg: 0 16px 40px -4px rgb(0 0 0 / 0.65), 0 6px 12px -4px rgb(0 0 0 / 0.45);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(.light) {
+    --color-bg: #09090b;
+    --color-surface: #141418;
+    --color-surface-2: #1c1c22;
+    --color-fg: #f4f4f5;
+    --color-muted: #a1a1aa;
+    --color-primary: #2dd4bf;
+    --color-primary-ink: #042f2e;
+    --color-border: #2a2a32;
+    --color-warn: #f59e0b;
+    --color-danger: #f87171;
+    --color-success: #4ade80;
+    --color-viewer-bg: #0e0e12;
+    --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.35);
+    --shadow-md: 0 4px 14px -2px rgb(0 0 0 / 0.5), 0 2px 6px -2px rgb(0 0 0 / 0.35);
+    --shadow-lg: 0 16px 40px -4px rgb(0 0 0 / 0.65), 0 6px 12px -4px rgb(0 0 0 / 0.45);
+  }
 }
 
 @layer base {
-  html, body { background: var(--color-bg); color: var(--color-fg); }
+  html, body {
+    background: var(--color-bg);
+    color: var(--color-fg);
+  }
   button:not(:disabled), [role="button"]:not(:disabled) { cursor: pointer; }
   body { font-family: var(--font-sans); line-height: 1.5; min-height: 100vh; }
   h1, h2, h3, h4 { font-family: var(--font-display); letter-spacing: -0.02em; }
@@ -31,6 +88,7 @@
   background: color-mix(in oklab, var(--color-surface) 88%, transparent);
   border: 1px solid var(--color-border);
   border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
   backdrop-filter: blur(12px);
 }
 
@@ -41,11 +99,13 @@
   gap: 0.5rem;
   min-height: 44px;
   padding: 0 1rem;
-  border-radius: 999px;
+  border-radius: var(--radius-full);
   border: 1px solid transparent;
   font-weight: 600;
   font-size: 0.95rem;
-  transition: transform 160ms ease, background 160ms ease, opacity 160ms ease;
+  transition: transform var(--duration-fast) var(--ease-out),
+    background var(--duration-fast) var(--ease-out),
+    opacity var(--duration-fast) var(--ease-out);
 }
 .btn:active { transform: translateY(1px); }
 .btn:disabled { opacity: 0.5; cursor: not-allowed; }
@@ -61,12 +121,13 @@
 .field {
   width: 100%;
   min-height: 44px;
-  border-radius: 0.75rem;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--color-border);
   background: var(--color-bg);
   color: var(--color-fg);
   padding: 0.6rem 0.8rem;
   outline: none;
+  transition: border-color var(--duration-fast) var(--ease-out);
 }
 .field:focus { border-color: var(--color-primary); }
 
@@ -74,11 +135,16 @@
   background: linear-gradient(90deg, var(--color-surface) 0%, var(--color-surface-2) 50%, var(--color-surface) 100%);
   background-size: 200% 100%;
   animation: shimmer 1.2s ease infinite;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-sm);
 }
 @keyframes shimmer { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }
 
 @media (prefers-reduced-motion: reduce) {
+  :root {
+    --duration-fast: 0ms;
+    --duration-normal: 0ms;
+    --duration-slow: 0ms;
+  }
   .skel { animation: none; }
-  .btn { transition: none; }
+  .btn, .field { transition: none; }
 }

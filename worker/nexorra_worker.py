@@ -6,6 +6,7 @@ The API process never imports these models. This file does, and only inside the 
 from __future__ import annotations
 
 import io
+import logging
 import os
 import struct
 import tempfile
@@ -20,6 +21,13 @@ from psycopg.types.json import Jsonb
 from app.db import create_pool, select_database_url
 from app.services.job_queue import claim_job, complete_job, fail_job, heartbeat, recover_stale
 from app.services.job_state import STAGE_PERCENT
+
+logger = logging.getLogger("nexorra.worker")
+if not logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+    logger.addHandler(_handler)
+    logger.setLevel(logging.INFO)
 
 HEARTBEAT_SECONDS = 30
 
@@ -60,6 +68,80 @@ def _empty_cache():
         return
 
 
+def _background_edge_density(rgb_img, alpha_img) -> float:
+    """Mean edge intensity (0..255) over background pixels (alpha <= 128)."""
+    from PIL import ImageFilter
+
+    edges = rgb_img.convert("L").filter(ImageFilter.FIND_EDGES)
+    edge_hist_total = 0.0
+    bg_count = 0
+    for e_val, a_val in zip(edges.getdata(), alpha_img.getdata()):
+        if a_val <= 128:
+            edge_hist_total += e_val
+            bg_count += 1
+    if bg_count == 0:
+        return 0.0
+    return edge_hist_total / bg_count
+
+
+def warn_preprocessing(
+    image: bytes,
+    meta: dict,
+    job_id: str | None = None,
+    check_clip: bool = False,
+) -> list[str]:
+    """Emit non-blocking warnings to the job log for poor foreground coverage or busy person scenes."""
+    warnings: list[str] = []
+    prefix = f"Job {job_id}: " if job_id else ""
+
+    fg_ratio = meta.get("foreground_ratio")
+    if fg_ratio is not None and (fg_ratio < 0.15 or fg_ratio > 0.85):
+        msg = (
+            f"{prefix}foreground covers {fg_ratio * 100:.1f}% of the image "
+            "(recommended 15%-85%); subject separation may be poor."
+        )
+        logger.warning(msg)
+        warnings.append(msg)
+
+    busy_person = False
+    if check_clip:
+        try:
+            import open_clip
+            import torch
+            from PIL import Image
+
+            model, _, preprocess = open_clip.create_model_and_transforms("ViT-B-32", pretrained="openai")
+            tokenizer = open_clip.get_tokenizer("ViT-B-32")
+            prompts = [
+                "a person in a busy scene",
+                "a single object on a plain background",
+            ]
+            image_t = preprocess(Image.open(io.BytesIO(image)).convert("RGB")).unsqueeze(0)
+            tokens = tokenizer(prompts)
+            with torch.no_grad():
+                image_f = model.encode_image(image_t)
+                text_f = model.encode_text(tokens)
+                image_f /= image_f.norm(dim=-1, keepdim=True)
+                text_f /= text_f.norm(dim=-1, keepdim=True)
+                probs = (100.0 * image_f @ text_f.T).softmax(dim=-1)[0]
+            if float(probs[0]) >= 0.6:
+                busy_person = True
+        except Exception:
+            busy_person = False
+
+    bg_edge = meta.get("bg_edge_density", 0.0)
+    if busy_person or bg_edge >= 28.0:
+        msg = (
+            f"{prefix}image looks like a person in a busy scene "
+            f"(bg_edge_density={bg_edge:.1f}); TripoSR works best on a single isolated object with a plain background."
+        )
+        logger.warning(msg)
+        warnings.append(msg)
+
+    meta["warnings"] = warnings
+    return warnings
+
+
 def preprocess_image(image: bytes, remove_bg: bool = True, target_size: int = 512) -> tuple[bytes, dict]:
     """Convert to RGB, optionally remove background, crop with margin, pad square, and LANCZOS-resize."""
     from PIL import Image
@@ -67,6 +149,9 @@ def preprocess_image(image: bytes, remove_bg: bool = True, target_size: int = 51
     with Image.open(io.BytesIO(image)) as raw:
         orig_w, orig_h = raw.size
         rgb = raw.convert("RGB")
+
+    fg_ratio: float | None = None
+    bg_edge_density: float = 0.0
 
     if remove_bg:
         from rembg import remove
@@ -77,6 +162,10 @@ def preprocess_image(image: bytes, remove_bg: bool = True, target_size: int = 51
         with Image.open(io.BytesIO(cut_bytes)) as cut:
             rgba = cut.convert("RGBA")
             alpha = rgba.getchannel("A")
+            total_pixels = max(1, alpha.width * alpha.height)
+            fg_pixels = sum(alpha.histogram()[129:])
+            fg_ratio = round(fg_pixels / total_pixels, 4)
+            bg_edge_density = round(_background_edge_density(rgb, alpha), 2)
             bbox = alpha.getbbox()
             if bbox:
                 x0, y0, x1, y1 = bbox
@@ -98,10 +187,13 @@ def preprocess_image(image: bytes, remove_bg: bool = True, target_size: int = 51
 
     out = io.BytesIO()
     resized.save(out, format="PNG")
-    meta = {
+    meta: dict = {
         "original_size": [orig_w, orig_h],
         "model_input_size": [target_size, target_size],
     }
+    if fg_ratio is not None:
+        meta["foreground_ratio"] = fg_ratio
+        meta["bg_edge_density"] = bg_edge_density
     return out.getvalue(), meta
 
 
@@ -136,11 +228,12 @@ def stage_generating(image: bytes, work: Path) -> tuple[bytes, bytes, bytes]:
     from PIL import Image
     from tsr.system import TSR
 
+    mc_resolution = int(os.environ.get("MC_RESOLUTION", "256"))
     model = TSR.from_pretrained("stabilityai/TripoSR", config_name="config.yaml", weight_name="model.ckpt")
     model.renderer.set_chunk_size(8192)
     model.to("cuda" if torch.cuda.is_available() else "cpu")
     scene = model([Image.open(io.BytesIO(image)).convert("RGB")], device=model.device)
-    meshes = model.extract_mesh(scene, resolution=128)
+    meshes = model.extract_mesh(scene, resolution=mc_resolution)
     mesh = meshes[0]
     glb_path, obj_path, stl_path = work / "model.glb", work / "model.obj", work / "model.stl"
     mesh.export(str(glb_path))
@@ -213,10 +306,12 @@ def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gp
         if mask is None:
             if pipeline == "gpu":
                 mask, meta = preprocess_image(image, remove_bg=True)
+                warn_preprocessing(image, meta, job_id=job_id, check_clip=True)
                 _save_input_dims(meta)
             else:
                 try:
                     mask, meta = preprocess_image(image, remove_bg=False)
+                    warn_preprocessing(image, meta, job_id=job_id, check_clip=False)
                     _save_input_dims(meta)
                 except Exception:
                     mask = image

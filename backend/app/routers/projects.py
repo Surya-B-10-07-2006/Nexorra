@@ -2,12 +2,14 @@ import io
 import uuid
 
 from fastapi import APIRouter, File, Request, UploadFile
+from fastapi.responses import Response
 from PIL import Image, UnidentifiedImageError
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
 from app.errors import APIError
 from app.services.auth import owns, user_id_from_request
+from app.services.job_state import OUTPUT_FILES
 
 router = APIRouter()
 
@@ -205,3 +207,23 @@ def set_label(asset_id: str, body: LabelBody, request: Request):
             )
         conn.commit()
     return {"asset_id": aid, "label": label, "label_locked": True}
+
+
+@router.delete("/projects/{project_id}", status_code=204)
+def delete_project(project_id: str, request: Request):
+    project = require_project(request, project_id)
+    pid = str(project["id"])
+    with request.app.state.db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, input_key FROM assets WHERE project_id = %s", (pid,))
+            assets = cur.fetchall()
+            cur.execute("DELETE FROM projects WHERE id = %s", (pid,))
+        conn.commit()
+    storage = request.app.state.storage
+    for asset in assets:
+        aid = str(asset["id"])
+        if asset.get("input_key"):
+            storage.delete(asset["input_key"])
+        for filename in OUTPUT_FILES:
+            storage.delete(f"assets/{aid}/outputs/{filename}")
+    return Response(status_code=204)

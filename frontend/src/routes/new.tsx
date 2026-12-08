@@ -38,7 +38,9 @@ function NewPage() {
     recoverStale();
     const t = window.setInterval(() => {
       const j = jobOf(projectId);
-      if (j?.status === "done" && j.versionId) navigate({ to: "/model", search: { version: j.versionId } });
+      if (j?.status === "done" && j.versionId) {
+        navigate({ to: "/model", search: { version: j.versionId, asset: "", job: "" } });
+      }
     }, 3000);
     return () => window.clearInterval(t);
   }, [ready, projectId, navigate, job?.status, job?.versionId]);

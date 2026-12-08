@@ -278,7 +278,7 @@ function ModelPage() {
               <ul className="mt-2 grid gap-1 text-sm">
                 {siblings.map((v) => (
                   <li key={v.id}>
-                    <Link to="/model" search={{ version: v.id }} className="text-primary">
+                    <Link to="/model" search={{ version: v.id, asset: "", job: "" }} className="text-primary">
                       {new Date(v.createdAt).toLocaleString()}
                     </Link>
                   </li>

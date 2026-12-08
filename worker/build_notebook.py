@@ -28,16 +28,35 @@ md(
 )
 
 code(
-    """# Pinned stack. Torch stays on the Colab T4 build when it is already installed.
-import importlib.util, subprocess, sys
+    """# Clone or update the repo if /content/nexorra is not already present.
+import os, subprocess
+
+REPO_DIR = "/content/nexorra"
+if not os.path.isdir(REPO_DIR):
+    repo_url = input("Git repo URL (or press Enter if you uploaded files to /content/nexorra): ").strip()
+    if repo_url:
+        subprocess.check_call(["git", "clone", repo_url, REPO_DIR])
+    else:
+        raise RuntimeError("/content/nexorra does not exist; clone or upload the repo first.")
+print("repo ready:", REPO_DIR)
+"""
+)
+
+code(
+    """# Pinned/Python-3.13-compatible stack. Torch stays on the Colab T4 build when already installed.
+import importlib.util, os, subprocess
 
 def sh(cmd):
     subprocess.check_call(cmd, shell=True)
 
 if importlib.util.find_spec("torch") is None:
     sh("pip install -q torch==2.4.1 --index-url https://download.pytorch.org/whl/cu121")
-sh("pip install -q rembg==2.0.57 open_clip_torch==2.26.1 trimesh==4.5.1 'psycopg[binary,pool]' pillow")
-sh("pip install -q git+https://github.com/VAST-AI-Research/TripoSR.git@d26c50a")
+sh("pip install 'rembg[cpu]>=2.0.61' 'open_clip_torch>=2.26.1' 'trimesh>=4.5.1' 'psycopg[binary,pool]' pillow")
+sh("pip install omegaconf einops transformers huggingface-hub imageio scikit-build-core pybind11 ninja")
+sh("pip install --no-build-isolation git+https://github.com/tatsy/torchmcubes.git")
+if not os.path.isdir("/content/TripoSR"):
+    sh("git clone https://github.com/VAST-AI-Research/TripoSR.git /content/TripoSR")
+    sh("git -C /content/TripoSR checkout d26c50a")
 print("deps ready", importlib.util.find_spec("torch") is not None)
 """
 )
@@ -63,12 +82,16 @@ secret("BACKEND_URL", "BACKEND_URL (tunnel URL, e.g. https://...trycloudflare.co
 secret("WORKER_TOKEN", "WORKER_TOKEN: ")
 os.environ["WORKER_ID"] = "colab-t4"
 os.environ["NEXORRA_PIPELINE"] = "gpu"
+os.environ.setdefault("MC_RESOLUTION", "256")
 print("secrets loaded")
 """
 )
 
 code(
     """# Download TripoSR weights once, before the poll loop, so the first job is not the first download.
+import sys
+if "/content/TripoSR" not in sys.path:
+    sys.path.insert(0, "/content/TripoSR")
 import torch
 from tsr.system import TSR
 device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -79,7 +102,7 @@ print("weights cached on", device)
 
 code(
     """import sys
-sys.path[:0] = ["/content/nexorra/backend", "/content/nexorra/worker"]
+sys.path[:0] = ["/content/nexorra/backend", "/content/nexorra/worker", "/content/TripoSR"]
 from nexorra_worker import main
 main()
 """
@@ -96,6 +119,6 @@ nb = {
     "cells": cells,
 }
 
-out = Path(__file__).resolve().parents[1] / "colab_worker.ipynb"
+out = Path(__file__).resolve().parent / "colab_worker.ipynb"
 out.write_text(json.dumps(nb, indent=2) + "\n")
 print(out)

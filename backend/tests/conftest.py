@@ -121,11 +121,28 @@ class _InMemoryCursor:
             rows = [r for r in self._tables["projects"].values() if r["user_id"] == str(p[0])]
             rows.sort(key=lambda r: r["created_at"])
             return rows
+        if q.startswith("UPDATE projects SET asset_ids = COALESCE( (SELECT"):
+            aid, pid = str(p[0]), str(p[1])
+            row = self._tables["projects"].get(pid)
+            if row:
+                row["asset_ids"] = [x for x in (row.get("asset_ids") or []) if x != aid]
+            return []
         if q.startswith("UPDATE projects SET asset_ids ="):
             new_ids, pid = list(p[0]), str(p[1])
             row = self._tables["projects"].get(pid)
             if row:
                 row["asset_ids"] = list(row.get("asset_ids") or []) + new_ids
+            return []
+        if q.startswith("DELETE FROM projects WHERE id ="):
+            pid = str(p[0])
+            self._tables["projects"].pop(pid, None)
+            removed_aids = [aid for aid, a in self._tables["assets"].items() if a.get("project_id") == pid]
+            for aid in removed_aids:
+                self._tables["assets"].pop(aid, None)
+                for jid in [j for j, row in self._tables["jobs"].items() if row.get("asset_id") == aid]:
+                    self._tables["jobs"].pop(jid, None)
+                for vid in [v for v, row in self._tables["versions"].items() if row.get("asset_id") == aid]:
+                    self._tables["versions"].pop(vid, None)
             return []
 
         # ASSETS
@@ -164,6 +181,24 @@ class _InMemoryCursor:
                 "updated_at": now,
             }
             self._tables["assets"][row["id"]] = row
+            return []
+        if q.startswith("SELECT id, user_id, project_id, input_key FROM assets WHERE id ="):
+            r = self._tables["assets"].get(str(p[0]))
+            return [r] if r else []
+        if q.startswith("SELECT id, input_key FROM assets WHERE project_id ="):
+            pid = str(p[0])
+            return [
+                {"id": r["id"], "input_key": r["input_key"]}
+                for r in self._tables["assets"].values()
+                if r.get("project_id") == pid
+            ]
+        if q.startswith("DELETE FROM assets WHERE id ="):
+            aid = str(p[0])
+            self._tables["assets"].pop(aid, None)
+            for jid in [j for j, row in self._tables["jobs"].items() if row.get("asset_id") == aid]:
+                self._tables["jobs"].pop(jid, None)
+            for vid in [v for v, row in self._tables["versions"].items() if row.get("asset_id") == aid]:
+                self._tables["versions"].pop(vid, None)
             return []
         if q.startswith("SELECT id, user_id, scores FROM assets WHERE id ="):
             r = self._tables["assets"].get(str(p[0]))

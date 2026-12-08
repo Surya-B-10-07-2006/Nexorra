@@ -58,6 +58,38 @@ def generate(asset_id: str, request: Request):
     return {"job_id": str(job["id"])}
 
 
+@router.delete("/assets/{asset_id}", status_code=204)
+def delete_asset(asset_id: str, request: Request):
+    uid = user_id_from_request(request)
+    aid = _parse_uuid(asset_id, "ASSET_NOT_FOUND", "That asset does not exist.", {"asset_id": asset_id})
+    with request.app.state.db.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, user_id, project_id, input_key FROM assets WHERE id = %s", (aid,))
+            asset = cur.fetchone()
+            if not asset or not owns(asset, uid):
+                raise APIError(404, "ASSET_NOT_FOUND", "That asset does not exist.", {"asset_id": asset_id})
+            cur.execute("DELETE FROM assets WHERE id = %s", (aid,))
+            if asset.get("project_id"):
+                cur.execute(
+                    """
+                    UPDATE projects
+                    SET asset_ids = COALESCE(
+                        (SELECT jsonb_agg(elem) FROM jsonb_array_elements_text(asset_ids) AS elem WHERE elem <> %s),
+                        '[]'::jsonb
+                    )
+                    WHERE id = %s
+                    """,
+                    (aid, str(asset["project_id"])),
+                )
+        conn.commit()
+    storage = request.app.state.storage
+    if asset.get("input_key"):
+        storage.delete(asset["input_key"])
+    for filename in OUTPUT_FILES:
+        storage.delete(output_key(aid, filename))
+    return Response(status_code=204)
+
+
 @router.get("/jobs/{job_id}")
 def get_job(job_id: str, request: Request):
     db = request.app.state.db

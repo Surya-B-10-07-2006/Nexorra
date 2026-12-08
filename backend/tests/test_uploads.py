@@ -13,7 +13,7 @@ if str(WORKER_DIR) not in sys.path:
 from conftest import make_supabase_token
 from app.main import create_app
 from app.services.storage import LocalStorage
-from nexorra_worker import preprocess_image
+from nexorra_worker import preprocess_image, warn_preprocessing
 
 USER_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 
@@ -90,3 +90,16 @@ def test_corrupt_file_rejected(tmp_path, pg_pool):
     )
     assert res.status_code == 400
     assert res.json()["error"]["code"] == "UPLOAD_TYPE"
+
+
+def test_warn_preprocessing_thresholds(caplog):
+    img = _image_bytes(256, 256, "PNG")
+    with caplog.at_level("WARNING", logger="nexorra.worker"):
+        low = warn_preprocessing(img, {"foreground_ratio": 0.10, "bg_edge_density": 5.0}, job_id="j1")
+        high = warn_preprocessing(img, {"foreground_ratio": 0.92, "bg_edge_density": 5.0}, job_id="j2")
+        busy = warn_preprocessing(img, {"foreground_ratio": 0.45, "bg_edge_density": 35.0}, job_id="j3")
+        ok = warn_preprocessing(img, {"foreground_ratio": 0.45, "bg_edge_density": 5.0}, job_id="j4")
+    assert len(low) == 1 and "10.0%" in low[0]
+    assert len(high) == 1 and "92.0%" in high[0]
+    assert len(busy) == 1 and "busy scene" in busy[0]
+    assert ok == []

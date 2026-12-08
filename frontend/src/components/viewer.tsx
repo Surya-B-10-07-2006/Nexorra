@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import type { MeshData, Material } from "@/lib/studio";
+import { useTheme } from "@/lib/theme";
 
 function GlbScene({ glbData }: { glbData: ArrayBuffer }) {
   const [scene, setScene] = useState<THREE.Group | null>(null);
@@ -17,6 +18,43 @@ function GlbScene({ glbData }: { glbData: ArrayBuffer }) {
       (gltf) => {
         if (cancelled) return;
         const root = gltf.scene;
+        root.traverse((obj) => {
+          if (!(obj instanceof THREE.Mesh)) return;
+          const hasVertexColors = Boolean(obj.geometry?.attributes?.color);
+          if (hasVertexColors) {
+            const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+            const updated = mats.map((m) => {
+              if (
+                m instanceof THREE.MeshStandardMaterial ||
+                m instanceof THREE.MeshBasicMaterial ||
+                m instanceof THREE.MeshPhysicalMaterial
+              ) {
+                m.vertexColors = true;
+                m.color.set("#ffffff");
+                m.needsUpdate = true;
+                return m;
+              }
+              return new THREE.MeshStandardMaterial({
+                color: "#ffffff",
+                vertexColors: true,
+                roughness: 0.55,
+                metalness: 0.08,
+              });
+            });
+            obj.material = Array.isArray(obj.material) ? updated : updated[0];
+          } else {
+            const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+            const hasTexture = mats.some((m) => Boolean((m as THREE.MeshStandardMaterial)?.map));
+            if (!hasTexture) {
+              obj.material = new THREE.MeshStandardMaterial({
+                color: "#d6d3d1",
+                vertexColors: false,
+                roughness: 0.55,
+                metalness: 0.08,
+              });
+            }
+          }
+        });
         const box = new THREE.Box3().setFromObject(root);
         const size = new THREE.Vector3();
         const center = new THREE.Vector3();
@@ -53,6 +91,9 @@ export function ModelViewer({
   ghost: number;
   confidenceOverlay: boolean;
 }) {
+  const { resolvedTheme } = useTheme();
+  const viewerBg = resolvedTheme === "dark" ? "#0e0e12" : "#eef2f6";
+
   const geometry = useMemo(() => {
     if (!mesh) return null;
     const geo = new THREE.BufferGeometry();
@@ -75,7 +116,7 @@ export function ModelViewer({
 
   return (
     <Canvas camera={{ position: [2.2, 1.2, 2.4], fov: 42 }} dpr={[1, 2]} gl={{ antialias: true }}>
-      <color attach="background" args={["#0e0e12"]} />
+      <color attach="background" args={[viewerBg]} />
       <ambientLight intensity={0.45} />
       <directionalLight position={[3, 4, 2]} intensity={1.3} />
       <directionalLight position={[-2, 1, -2]} intensity={0.35} />

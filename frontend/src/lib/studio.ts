@@ -93,9 +93,9 @@ function empty(): DB {
 }
 
 function load(): DB {
-  if (typeof localStorage === "undefined") return empty();
+  if (typeof window === "undefined" || typeof window.localStorage === "undefined") return empty();
   try {
-    const raw = localStorage.getItem(KEY);
+    const raw = window.localStorage.getItem(KEY);
     if (!raw) return empty();
     return { ...empty(), ...JSON.parse(raw) };
   } catch {
@@ -107,7 +107,13 @@ let db = load();
 const listeners = new Set<() => void>();
 
 function save() {
-  localStorage.setItem(KEY, JSON.stringify(db));
+  if (typeof window !== "undefined" && typeof window.localStorage !== "undefined") {
+    try {
+      window.localStorage.setItem(KEY, JSON.stringify(db));
+    } catch {
+      // ignore storage errors
+    }
+  }
   listeners.forEach((l) => l());
 }
 
@@ -688,6 +694,42 @@ export function downloadText(filename: string, text: string, mime: string) {
   a.download = filename;
   a.click();
   URL.revokeObjectURL(url);
+}
+
+export function deleteProject(projectId: string) {
+  const me = currentUser();
+  if (!me) return;
+  const target = db.projects.find((p) => p.id === projectId && p.userId === me.id);
+  if (!target) return;
+  db = {
+    ...db,
+    projects: db.projects.filter((p) => p.id !== projectId),
+    assets: db.assets.filter((a) => a.projectId !== projectId),
+    jobs: db.jobs.filter((j) => j.projectId !== projectId),
+    versions: db.versions.filter((v) => v.projectId !== projectId),
+  };
+  save();
+}
+
+export function allJobs() {
+  const me = currentUser();
+  if (!me) return [];
+  const myIds = new Set(db.projects.filter((p) => p.userId === me.id).map((p) => p.id));
+  return db.jobs.filter((j) => myIds.has(j.projectId)).sort((a, b) => b.heartbeat - a.heartbeat);
+}
+
+export function deleteJob(jobId: string) {
+  const me = currentUser();
+  if (!me) return;
+  const myIds = new Set(db.projects.filter((p) => p.userId === me.id).map((p) => p.id));
+  const target = db.jobs.find((j) => j.id === jobId && myIds.has(j.projectId));
+  if (!target) return;
+  db = {
+    ...db,
+    jobs: db.jobs.filter((j) => j.id !== jobId),
+    projects: db.projects.map((p) => (p.jobId === jobId ? { ...p, jobId: undefined } : p)),
+  };
+  save();
 }
 
 export { err };

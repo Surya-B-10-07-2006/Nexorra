@@ -27,6 +27,9 @@ class Storage:
     def get(self, key: str) -> bytes | None:
         raise NotImplementedError
 
+    def delete(self, key: str) -> None:
+        raise NotImplementedError
+
 
 class LocalStorage(Storage):
     def __init__(self, root: str = "storage"):
@@ -52,6 +55,11 @@ class LocalStorage(Storage):
         if not path.is_file():
             return None
         return path.read_bytes()
+
+    def delete(self, key: str) -> None:
+        path = self._path(key)
+        if path.is_file():
+            path.unlink()
 
 
 class SupabaseStorage(Storage):
@@ -122,6 +130,16 @@ class SupabaseStorage(Storage):
             return None
         resp.raise_for_status()
         return resp.content
+
+    def delete(self, key: str) -> None:
+        bucket, obj_path = self._bucket_and_path(key)
+        resp = self._client.delete(
+            f"{self.base_url}/object/{bucket}/{obj_path}",
+            headers=self.headers,
+        )
+        if resp.status_code in (400, 404):
+            return
+        resp.raise_for_status()
 
 
 def select_storage(env: Mapping[str, str] | None = None) -> Storage:
