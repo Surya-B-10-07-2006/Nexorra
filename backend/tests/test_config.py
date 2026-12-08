@@ -22,3 +22,49 @@ def test_validate_secrets_rejects_missing_or_short_worker_token():
     with pytest.raises(RuntimeError, match="WORKER_TOKEN"):
         validate_secrets({})
     validate_secrets({"WORKER_TOKEN": "y" * 32})
+
+
+def test_supabase_url_is_refused():
+    """Confirm that a supabase.co or supabase.com TEST_DATABASE_URL is rejected before any DB call."""
+    from conftest import _check_not_supabase
+
+    with pytest.raises(RuntimeError, match="real Supabase host"):
+        _check_not_supabase("postgresql://postgres:pw@db.abcdef.supabase.co:5432/postgres")
+    with pytest.raises(RuntimeError, match="real Supabase host"):
+        _check_not_supabase("postgresql://postgres:pw@db.abcdef.supabase.com:5432/postgres")
+    _check_not_supabase("postgresql://postgres:pw@localhost:5432/nexorra_test")
+
+
+def test_stub_does_not_replace_existing_auth_uid(pg_pool):
+    """auth.uid() must not be overwritten if it already exists (idempotency guard)."""
+    import os
+    if not os.environ.get("TEST_DATABASE_URL", "").strip():
+        pytest.skip("requires TEST_DATABASE_URL")
+
+    marker_body = "SELECT '00000000-0000-0000-0000-000000000001'::uuid"
+    stub_sql = (
+        "CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE "
+        f"AS $f$ {marker_body} $f$;"
+    )
+    from pathlib import Path
+    stub_path = Path(__file__).resolve().parent / "supabase_auth_stub.sql"
+
+    with pg_pool.connection() as conn:
+        with conn.cursor() as cur:
+            # Plant a marker body
+            cur.execute(stub_sql)
+            # Re-run the stub (should skip creation because function exists)
+            cur.execute(stub_path.read_text(encoding="utf-8"))
+            # Confirm the body is still the marker
+            cur.execute(
+                "SELECT prosrc FROM pg_proc p "
+                "JOIN pg_namespace n ON n.oid = p.pronamespace "
+                "WHERE n.nspname = 'auth' AND p.proname = 'uid'"
+            )
+            row = cur.fetchone()
+        conn.commit()
+
+    assert row is not None
+    assert marker_body in (row.get("prosrc") or ""), (
+        f"auth.uid() body was replaced by the stub. Got: {row}"
+    )

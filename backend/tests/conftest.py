@@ -441,20 +441,50 @@ class InMemoryPgPool:
         yield _InMemoryConnection(self.tables)
 
 
+_SUPABASE_HOSTS = ("supabase.co", "supabase.com")
+
+
+def _check_not_supabase(url: str) -> None:
+    """Refuse to run destructive test migrations against a real Supabase project."""
+    from urllib.parse import urlparse
+    host = (urlparse(url).hostname or "").lower()
+    for suffix in _SUPABASE_HOSTS:
+        if host == suffix or host.endswith(f".{suffix}"):
+            msg = (
+                f"Refusing to run tests: TEST_DATABASE_URL points to a real Supabase host ({host}). "
+                "Use a local throwaway database instead."
+            )
+            print(msg)
+            raise RuntimeError(msg)
+
+
 @pytest.fixture
 def pg_pool():
     test_url = os.environ.get("TEST_DATABASE_URL", "").strip()
     if test_url:
+        _check_not_supabase(test_url)
         from app.db import create_pool
 
         pool = create_pool(test_url)
+        stub = Path(__file__).resolve().parent / "supabase_auth_stub.sql"
         m1 = Path(__file__).resolve().parents[1] / "migrations" / "0001_init.sql"
         m2 = Path(__file__).resolve().parents[1] / "migrations" / "0002_supabase_auth.sql"
         with pool.connection() as conn:
             with conn.cursor() as cur:
+                cur.execute(stub.read_text(encoding="utf-8"))
                 cur.execute(m1.read_text(encoding="utf-8"))
                 cur.execute(m2.read_text(encoding="utf-8"))
-                cur.execute("TRUNCATE profiles, projects, assets, jobs, versions CASCADE")
+                cur.execute("TRUNCATE auth.users CASCADE")
+                # Seed the canonical test user used across all test modules.
+                # display_name is NULL so /auth/me falls through to user_metadata.
+                cur.execute(
+                    "INSERT INTO auth.users (id, email, raw_user_meta_data) "
+                    "VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'test@nexorra.local', '{}')"
+                )
+                cur.execute(
+                    "UPDATE profiles SET display_name = NULL "
+                    "WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'"
+                )
             conn.commit()
         try:
             yield pool
