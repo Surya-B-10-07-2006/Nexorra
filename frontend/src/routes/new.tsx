@@ -1,4 +1,4 @@
-import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { Shell, useReady, useStudio } from "@/components/chrome";
 import { apiFetch, apiToken, rememberGpu } from "@/lib/api";
@@ -120,7 +120,13 @@ function NewPage() {
   return (
     <Shell>
       {!project ? (
-        <p className="text-muted">That project is not on this account.</p>
+        <div className="glass mx-auto max-w-md p-6 text-center">
+          <h1 className="text-xl font-semibold text-fg">Project not found</h1>
+          <p className="mt-2 text-sm text-muted">That project is not on this account.</p>
+          <Link to="/dashboard" className="btn btn-primary mt-5">
+            Back to dashboard
+          </Link>
+        </div>
       ) : (
         <div className="grid gap-6">
           <div>

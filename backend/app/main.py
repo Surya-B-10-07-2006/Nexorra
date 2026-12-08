@@ -67,18 +67,6 @@ def create_app(db=None, storage=None) -> FastAPI:
                 pool.close()
 
     app = FastAPI(title="Nexorra", lifespan=lifespan)
-    cors_origins = [
-        origin.strip()
-        for origin in os.environ.get("CORS_ORIGINS", "http://localhost:8080").split(",")
-        if origin.strip()
-    ]
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=cors_origins,
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
     app.add_exception_handler(APIError, api_error_handler)
     app.state.db = db
     app.state.storage = storage or select_storage()
@@ -97,6 +85,16 @@ def create_app(db=None, storage=None) -> FastAPI:
             "status": response.status_code,
         }))
         return response
+
+    cors_raw = os.environ.get("CORS_ORIGINS") or "http://localhost:8080"
+    cors_origins = [origin.strip() for origin in cors_raw.split(",") if origin.strip()]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
     app.include_router(auth_routes.router)
     app.include_router(projects.router)

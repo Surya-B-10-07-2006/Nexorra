@@ -1,10 +1,12 @@
 import { createRootRoute, HeadContent, Outlet, Scripts } from "@tanstack/react-router";
 import { AuthProvider } from "@/lib/auth/provider";
+import { NotFound } from "@/components/not-found";
 import { PreviewHostBridge } from "@/components/preview-host-bridge";
 import { THEME_INIT_SCRIPT, ThemeProvider } from "@/lib/theme";
 import appCss from "../styles.css?url";
 
 export const Route = createRootRoute({
+  notFoundComponent: NotFound,
   head: () => ({
     meta: [
       { charSet: "utf-8" },

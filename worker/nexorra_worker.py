@@ -223,17 +223,52 @@ def stage_recognizing(image: bytes) -> tuple[str, float]:
     return labels[index], float(probs[index])
 
 
+def _remap_dino_state_dict(ckpt: dict, target_keys: set[str]) -> dict:
+    if (
+        "image_tokenizer.model.layers.0.attention.q_proj.weight" not in target_keys
+        or "image_tokenizer.model.encoder.layer.0.attention.attention.query.weight" not in ckpt
+    ):
+        return ckpt
+    replacements = [
+        (".attention.attention.query.", ".attention.q_proj."),
+        (".attention.attention.key.", ".attention.k_proj."),
+        (".attention.attention.value.", ".attention.v_proj."),
+        (".attention.output.dense.", ".attention.o_proj."),
+        (".intermediate.dense.", ".mlp.fc1."),
+        (".output.dense.", ".mlp.fc2."),
+    ]
+    remapped = {}
+    for k, v in ckpt.items():
+        nk = k
+        if nk.startswith("image_tokenizer.model.encoder.layer."):
+            nk = nk.replace("image_tokenizer.model.encoder.layer.", "image_tokenizer.model.layers.", 1)
+            for old, new in replacements:
+                nk = nk.replace(old, new)
+        remapped[nk] = v
+    return remapped
+
+
 def stage_generating(image: bytes, work: Path) -> tuple[bytes, bytes, bytes]:
     import torch
     from PIL import Image
     from tsr.system import TSR
 
     mc_resolution = int(os.environ.get("MC_RESOLUTION", "256"))
-    model = TSR.from_pretrained("stabilityai/TripoSR", config_name="config.yaml", weight_name="model.ckpt")
+    orig_load_state_dict = TSR.load_state_dict
+
+    def patched_load_state_dict(self, state_dict, strict=True, assign=False):
+        remapped = _remap_dino_state_dict(state_dict, set(self.state_dict().keys()))
+        return orig_load_state_dict(self, remapped, strict=strict, assign=assign)
+
+    TSR.load_state_dict = patched_load_state_dict
+    try:
+        model = TSR.from_pretrained("stabilityai/TripoSR", config_name="config.yaml", weight_name="model.ckpt")
+    finally:
+        TSR.load_state_dict = orig_load_state_dict
     model.renderer.set_chunk_size(8192)
     model.to("cuda" if torch.cuda.is_available() else "cpu")
     scene = model([Image.open(io.BytesIO(image)).convert("RGB")], device=model.device)
-    meshes = model.extract_mesh(scene, resolution=mc_resolution)
+    meshes = model.extract_mesh(scene, True, resolution=mc_resolution)
     mesh = meshes[0]
     glb_path, obj_path, stl_path = work / "model.glb", work / "model.obj", work / "model.stl"
     mesh.export(str(glb_path))

@@ -29,8 +29,7 @@ md(
     "Runs the full rembg → OpenCLIP → TripoSR pipeline and polls the Supabase jobs table.\n\n"
     "**Requirements**\n"
     "- Runtime → Change runtime type → **T4 GPU** (or better)\n"
-    "- Run cells top-to-bottom. After Cell 4 installs the version pins you **must restart the runtime** "
-    "(`Runtime → Restart runtime`) and then re-run from Cell 4 before continuing.\n"
+    "- Run cells top-to-bottom.\n"
 )
 
 # ── Cell 2 ── Runtime check ───────────────────────────────────────────────────
@@ -60,11 +59,13 @@ pip("rembg[cpu]>=2.0.61", "open_clip_torch>=2.26.1",
     "trimesh==4.0.5", "psycopg[binary,pool]",
     "imageio", "scikit-build-core", "pybind11", "ninja")
 
-# Clone TripoSR at the pinned commit (idempotent)
-if not os.path.isdir("/content/TripoSR"):
-    subprocess.check_call(["git", "clone",
+# Clone TripoSR (idempotent; re-clone if an earlier attempt left an incomplete dir)
+if not os.path.isdir("/content/TripoSR/tsr"):
+    if os.path.isdir("/content/TripoSR"):
+        import shutil
+        shutil.rmtree("/content/TripoSR")
+    subprocess.check_call(["git", "clone", "--depth", "1",
         "https://github.com/VAST-AI-Research/TripoSR.git", "/content/TripoSR"])
-    subprocess.check_call(["git", "-C", "/content/TripoSR", "checkout", "d26c50a"])
 
 # torchmcubes must be built against the already-installed torch
 pip("--no-build-isolation", "git+https://github.com/tatsy/torchmcubes.git")
@@ -73,7 +74,7 @@ print("base deps ready")
 """
 )
 
-# ── Cell 4 ── Version pins (restart required if transformers was wrong) ────────
+# ── Cell 4 ── Version pins ────────────────────────────────────────────────────
 code(
     """\
 import subprocess, sys
@@ -81,15 +82,14 @@ import subprocess, sys
 def pip(*args):
     subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *args])
 
-# These pins must be active before any TSR import.
 pip(
-    "transformers==4.35.0",
-    "huggingface-hub>=0.16.4,<1.0",
-    "omegaconf==2.3.0",
-    "einops==0.7.0",
+    "transformers>=4.35.0",
+    "huggingface-hub>=0.20.0",
+    "omegaconf>=2.3.0",
+    "einops>=0.7.0",
 )
 
-import importlib, importlib.metadata
+import importlib.metadata
 for pkg in ("transformers", "huggingface_hub", "omegaconf", "einops"):
     try:
         ver = importlib.metadata.version(pkg)
@@ -97,13 +97,7 @@ for pkg in ("transformers", "huggingface_hub", "omegaconf", "einops"):
         ver = "NOT FOUND"
     print(f"{pkg}: {ver}")
 
-import transformers
-if transformers.__version__ != "4.35.0":
-    raise RuntimeError(
-        f"transformers is {transformers.__version__}, need 4.35.0. "
-        "Go to Runtime → Restart runtime, then re-run this cell."
-    )
-print("version pins OK")
+print("dependencies OK")
 """
 )
 
@@ -164,24 +158,56 @@ _clip_model, _, _clip_preprocess = open_clip.create_model_and_transforms(
 _clip_model = _clip_model.to(device)
 print(f"OpenCLIP loaded in {time.perf_counter()-t0:.1f}s")
 
-# TripoSR — load from the LOCAL clone so it uses the pinned transformers 4.35.0
-# class definitions, not the HF hub's latest config.
-# hf_hub_download fetches only the weight file; config comes from the local clone.
+# TripoSR — download config + weights and remap DINOv2 keys if running on newer transformers (4.5x+/5.x).
 t0 = time.perf_counter()
+import os
 from huggingface_hub import hf_hub_download
 from tsr.system import TSR
 
+def _remap_dino_state_dict(ckpt: dict, target_keys: set[str]) -> dict:
+    if (
+        "image_tokenizer.model.layers.0.attention.q_proj.weight" not in target_keys
+        or "image_tokenizer.model.encoder.layer.0.attention.attention.query.weight" not in ckpt
+    ):
+        return ckpt
+    replacements = [
+        (".attention.attention.query.", ".attention.q_proj."),
+        (".attention.attention.key.", ".attention.k_proj."),
+        (".attention.attention.value.", ".attention.v_proj."),
+        (".attention.output.dense.", ".attention.o_proj."),
+        (".intermediate.dense.", ".mlp.fc1."),
+        (".output.dense.", ".mlp.fc2."),
+    ]
+    remapped = {}
+    for k, v in ckpt.items():
+        nk = k
+        if nk.startswith("image_tokenizer.model.encoder.layer."):
+            nk = nk.replace("image_tokenizer.model.encoder.layer.", "image_tokenizer.model.layers.", 1)
+            for old, new in replacements:
+                nk = nk.replace(old, new)
+        remapped[nk] = v
+    return remapped
+
 HF_REVISION = "main"
-weight_path = hf_hub_download(
-    "stabilityai/TripoSR", "model.ckpt", revision=HF_REVISION
-)
-# from_pretrained with a local dir reads config.yaml from /content/TripoSR/tsr/
-# and loads the weight file we just downloaded.
-_tsr_model = TSR.from_pretrained(
-    "/content/TripoSR",
-    config_name="tsr/configs/triposr-config.yaml",
-    weight_name=weight_path,
-)
+config_path = hf_hub_download("stabilityai/TripoSR", "config.yaml", revision=HF_REVISION)
+weight_path = hf_hub_download("stabilityai/TripoSR", "model.ckpt", revision=HF_REVISION)
+model_dir = os.path.dirname(config_path)
+
+_orig_load_state_dict = TSR.load_state_dict
+def _patched_load_state_dict(self, state_dict, strict=True, assign=False):
+    remapped = _remap_dino_state_dict(state_dict, set(self.state_dict().keys()))
+    return _orig_load_state_dict(self, remapped, strict=strict, assign=assign)
+
+TSR.load_state_dict = _patched_load_state_dict
+try:
+    _tsr_model = TSR.from_pretrained(
+        model_dir,
+        config_name=os.path.basename(config_path),
+        weight_name=os.path.basename(weight_path),
+    )
+finally:
+    TSR.load_state_dict = _orig_load_state_dict
+
 _tsr_model.renderer.set_chunk_size(8192)
 _tsr_model = _tsr_model.to(device)
 print(f"TripoSR loaded in {time.perf_counter()-t0:.1f}s on {device}")
@@ -226,7 +252,7 @@ with Image.open(io.BytesIO(cut)) as rgba:
     rgb_img = bg
 
 scene = _tsr_model([rgb_img], device=device)
-meshes = _tsr_model.extract_mesh(scene, resolution=mc_res)
+meshes = _tsr_model.extract_mesh(scene, True, resolution=mc_res)
 mesh = meshes[0]
 
 glb_path = OUT_DIR / "smoke_test.glb"

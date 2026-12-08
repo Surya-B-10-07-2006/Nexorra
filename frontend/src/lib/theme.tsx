@@ -10,6 +10,7 @@ export const THEME_INIT_SCRIPT = `(function(){try{var k=${JSON.stringify(THEME_S
 interface ThemeContextValue {
   theme: ThemeMode;
   resolvedTheme: ResolvedTheme;
+  mounted: boolean;
   setTheme: (next: ThemeMode) => void;
 }
 
@@ -44,14 +45,16 @@ function applyThemeToDom(resolved: ResolvedTheme) {
 }
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
-  const [theme, setThemeState] = useState<ThemeMode>(() => readStoredTheme());
-  const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(() => getSystemTheme());
+  const [theme, setThemeState] = useState<ThemeMode>("system");
+  const [systemTheme, setSystemTheme] = useState<ResolvedTheme>("dark");
+  const [mounted, setMounted] = useState(false);
 
   const resolvedTheme: ResolvedTheme = theme === "system" ? systemTheme : theme;
 
   useEffect(() => {
     setThemeState(readStoredTheme());
     setSystemTheme(getSystemTheme());
+    setMounted(true);
   }, []);
 
   useEffect(() => {
@@ -65,8 +68,9 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
+    if (!mounted) return;
     applyThemeToDom(resolvedTheme);
-  }, [resolvedTheme]);
+  }, [mounted, resolvedTheme]);
 
   const setTheme = useCallback((next: ThemeMode) => {
     setThemeState(next);
@@ -80,8 +84,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo(
-    () => ({ theme, resolvedTheme, setTheme }),
-    [theme, resolvedTheme, setTheme],
+    () => ({ theme, resolvedTheme, mounted, setTheme }),
+    [theme, resolvedTheme, mounted, setTheme],
   );
 
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;

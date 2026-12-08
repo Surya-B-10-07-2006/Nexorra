@@ -137,7 +137,15 @@ function ModelPage() {
   return (
     <Shell>
       {!version && !activeAssetId ? (
-        <p className="text-muted">That version is not available.</p>
+        <div className="glass mx-auto max-w-md p-6 text-center">
+          <h1 className="text-xl font-semibold text-fg">Model not found</h1>
+          <p className="mt-2 text-sm text-muted">
+            That model version or asset is not available on this account.
+          </p>
+          <Link to="/dashboard" className="btn btn-primary mt-5">
+            Back to dashboard
+          </Link>
+        </div>
       ) : !version ? (
         <div className="grid gap-4 lg:grid-cols-[1fr_320px]">
           <div className="glass h-[70vh] min-h-80 overflow-hidden">

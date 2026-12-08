@@ -8,7 +8,7 @@ const OPTIONS: Array<{ value: ThemeMode; label: string; Icon: typeof Sun }> = [
 ];
 
 export function ThemeToggle({ showLabels = false }: { showLabels?: boolean }) {
-  const { theme, setTheme } = useTheme();
+  const { theme, mounted, setTheme } = useTheme();
 
   return (
     <div
@@ -17,7 +17,7 @@ export function ThemeToggle({ showLabels = false }: { showLabels?: boolean }) {
       className="inline-flex items-center gap-0.5 rounded-full border border-border bg-surface-2 p-1"
     >
       {OPTIONS.map(({ value, label, Icon }) => {
-        const active = theme === value;
+        const active = mounted && theme === value;
         return (
           <button
             key={value}
