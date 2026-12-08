@@ -1,7 +1,7 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { Shell, useReady, useStudio } from "@/components/chrome";
-import { apiFetch, apiToken, rememberGpu } from "@/lib/api";
+import { apiFetch, apiBaseUrl, apiToken, dataUrlToBlob, rememberGpu } from "@/lib/api";
 import {
   analyzeFiles,
   attachAssets,
@@ -70,51 +70,83 @@ function NewPage() {
 
   async function generateOnGpu() {
     if (!project) return;
+    setError("");
     setGpuNote("");
-    if (!(await apiToken())) {
-      setGpuNote("Backend not signed in — running Preview (not reconstructed) in browser.");
-      try {
-        enqueueJob(project.id);
-      } catch (e) {
-        setError(e instanceof Error ? e.message : "Could not start.");
-      }
+
+    // Step 0: auth guard
+    const token = await apiToken();
+    if (!token) {
+      setError("Sign in required");
+      void navigate({ to: "/login", search: { mode: "login" } });
       return;
     }
+
+    // Step 1: backend reachability
+    const apiUrl = apiBaseUrl();
     try {
-      const created = (await apiFetch("/projects", {
+      await apiFetch("/health");
+    } catch (e) {
+      setError(`Backend not reachable at ${apiUrl}: ${e instanceof Error ? e.message : String(e)}`);
+      return;
+    }
+
+    // Step 2: POST /projects
+    let created: { id: string };
+    try {
+      created = (await apiFetch("/projects", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: project.name }),
       })) as { id: string };
+    } catch (e) {
+      setError(`POST /projects failed: ${e instanceof Error ? e.message : String(e)}`);
+      return;
+    }
+
+    // Step 3: dataUrlToBlob + POST /projects/{id}/assets
+    let assetId: string;
+    try {
       const body = new FormData();
       for (const asset of assets) {
-        const blob = await (await fetch(asset.dataUrl)).blob();
+        const blob = await dataUrlToBlob(asset.dataUrl);
         body.append("files", blob, asset.name.toLowerCase().endsWith(".png") ? asset.name : "photo.jpg");
       }
       const uploaded = (await apiFetch(`/projects/${created.id}/assets`, { method: "POST", body })) as {
         assets: { id: string }[];
       };
-      const assetId = uploaded.assets[0]?.id;
-      if (!assetId) throw new Error("The API did not keep a photo.");
-      if (label) {
+      const id = uploaded.assets[0]?.id;
+      if (!id) throw new Error("The API did not return an asset id.");
+      assetId = id;
+    } catch (e) {
+      setError(`POST /projects/${created.id}/assets failed: ${e instanceof Error ? e.message : String(e)}`);
+      return;
+    }
+
+    // Step 4 (optional): save label
+    if (label) {
+      try {
         await apiFetch(`/assets/${assetId}/label`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ label }),
         });
-      }
-      const queued = (await apiFetch(`/assets/${assetId}/generate`, { method: "POST" })) as { job_id: string };
-      rememberGpu(assetId, queued.job_id);
-      window.location.assign(`/model?asset=${assetId}&job=${queued.job_id}`);
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : "Backend unreachable";
-      setGpuNote(`${msg} — falling back to Preview (not reconstructed).`);
-      try {
-        enqueueJob(project.id);
-      } catch (fallbackErr) {
-        setError(fallbackErr instanceof Error ? fallbackErr.message : "Could not start.");
+      } catch (e) {
+        setError(`POST /assets/${assetId}/label failed: ${e instanceof Error ? e.message : String(e)}`);
+        return;
       }
     }
+
+    // Step 5: POST /assets/{id}/generate
+    let queued: { job_id: string };
+    try {
+      queued = (await apiFetch(`/assets/${assetId}/generate`, { method: "POST" })) as { job_id: string };
+    } catch (e) {
+      setError(`POST /assets/${assetId}/generate failed: ${e instanceof Error ? e.message : String(e)}`);
+      return;
+    }
+
+    rememberGpu(assetId, queued.job_id);
+    window.location.assign(`/model?asset=${assetId}&job=${queued.job_id}`);
   }
 
   return (

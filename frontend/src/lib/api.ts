@@ -65,6 +65,27 @@ export function lastGpu(): { assetId: string; jobId: string } | null {
   }
 }
 
+export async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
+  if (!dataUrl.startsWith("data:")) {
+    return (await fetch(dataUrl)).blob();
+  }
+  const comma = dataUrl.indexOf(",");
+  if (comma === -1) throw new Error("Invalid data URL");
+  const header = dataUrl.slice(5, comma);
+  const body = dataUrl.slice(comma + 1);
+  const mime = header.split(";")[0] || "application/octet-stream";
+  const isBase64 = header.split(";").includes("base64");
+  if (!isBase64) {
+    return new Blob([decodeURIComponent(body)], { type: mime });
+  }
+  const binary = atob(body);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mime });
+}
+
 export async function downloadServerExport(assetId: string, filename: "model.glb" | "model.obj" | "model.stl") {
   const headers = new Headers();
   const token = await apiToken();
