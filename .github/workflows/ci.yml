@@ -9,7 +9,7 @@ jobs:
       postgres:
         image: postgres:16
         env:
-          POSTGRES_DB: nexorra
+          POSTGRES_DB: nexorra_test
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
         ports:
@@ -35,4 +35,4 @@ jobs:
       - run: python3 -m pytest backend/tests -q
         env:
           NEXORRA_GPU: "0"
-          TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/nexorra
+          TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/nexorra_test
