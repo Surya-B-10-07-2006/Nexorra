@@ -26,6 +26,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const APP_ENV_REL_PATH = ".grok/app-env.json";
+export const APP_ENV_TEMPLATE_REL_PATH = "app-env.template.json";
 
 const VITE_PREFIX = "VITE_";
 
@@ -51,13 +52,16 @@ export function parseAppEnv(text) {
   return env;
 }
 
-/** The app env recorded under `root`, or `{}` when the file is absent. */
+/** The app env recorded under `root`, falling back to `app-env.template.json`, or `{}` when absent. */
 export function readAppEnv(root) {
-  try {
-    return parseAppEnv(readFileSync(join(root, APP_ENV_REL_PATH), "utf8"));
-  } catch {
-    return {};
+  for (const relPath of [APP_ENV_REL_PATH, APP_ENV_TEMPLATE_REL_PATH]) {
+    try {
+      return parseAppEnv(readFileSync(join(root, relPath), "utf8"));
+    } catch {
+      // try fallback
+    }
   }
+  return {};
 }
 
 /** File values under the process environment: an explicit override wins. */
@@ -111,7 +115,11 @@ function main(argv) {
     process.exit(2);
   }
   const env = mergeAppEnv(readAppEnv(projectRoot()), process.env);
-  const child = spawn(command, args, { stdio: "inherit", env, shell: process.platform === "win32" });
+  const child = spawn(command, args, {
+    stdio: "inherit",
+    env,
+    shell: process.platform === "win32" && !command.toLowerCase().endsWith(".exe"),
+  });
   // The dev server is long-running and is stopped by signalling this wrapper.
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     process.on(signal, () => child.kill(signal));

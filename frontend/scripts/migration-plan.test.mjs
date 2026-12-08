@@ -57,9 +57,13 @@ test("non-.sql entries are dropped (readdir also yields the auth/ directory)", (
 });
 
 test("the auth schema ships outside the globbed directory", () => {
-  const migrationsDir = join(projectRoot(), "migrations");
-  assert.deepEqual(pendingMigrations(readdirSync(migrationsDir), []), []);
-  assert.ok(readdirSync(join(migrationsDir, "auth")).includes("0001_auth.sql"));
+  const frontendMigrationsDir = join(projectRoot(), "migrations");
+  const frontendEntries = existsSync(frontendMigrationsDir) ? readdirSync(frontendMigrationsDir) : [];
+  assert.deepEqual(pendingMigrations(frontendEntries, []), []);
+  const backendMigrationsDir = join(projectRoot(), "..", "backend", "migrations");
+  const backendFiles = readdirSync(backendMigrationsDir);
+  assert.ok(backendFiles.includes("0001_init.sql"));
+  assert.ok(backendFiles.includes("0002_supabase_auth.sql"));
 });
 
 test("this workspace's auth schema copy is byte-identical to its source", () => {
