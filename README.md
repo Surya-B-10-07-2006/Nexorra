@@ -95,4 +95,4 @@ Or run individually:
 npm --prefix frontend test
 cd backend && python -m pytest tests -q
 ```
-*(Note: `test_gpu_integration` is skipped unless `NEXORRA_GPU=1`. Set `TEST_DATABASE_URL` to run backend tests against a real Postgres instance.)*
+*(Note: Backend and worker are tested on Python 3.10 and 3.12. `test_gpu_integration` is skipped unless `NEXORRA_GPU=1`. Set `TEST_DATABASE_URL` to run backend tests against a real Postgres instance.)*

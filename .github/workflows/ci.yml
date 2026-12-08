@@ -26,6 +26,7 @@ jobs:
           node-version: "22"
       - uses: actions/setup-python@v5
         with:
+          # Keep 3.10 to match Colab's runtime (3.10-3.11) and ensure compatibility across 3.10-3.12.
           python-version: "3.10"
       - run: npm --prefix frontend install
       - run: npm --prefix frontend test

@@ -403,7 +403,8 @@ class _InMemoryCursor:
             r = self._tables["versions"].get(str(p[0]))
             return [r] if r else []
 
-        raise NotImplementedError(f"InMemoryPgPool does not implement SQL: {re.sub(r'\\s+', ' ', q)}")
+        normalized = re.sub(r"\s+", " ", q)
+        raise NotImplementedError(f"InMemoryPgPool does not implement SQL: {normalized}")
 
 
 class _InMemoryConnection:
