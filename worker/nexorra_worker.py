@@ -1,4 +1,4 @@
-"""Colab GPU worker. Claims Postgres jobs and runs rembg → OpenCLIP → TripoSR → confidence → upload.
+"""Colab GPU worker. Claims Postgres jobs and runs rembg → OpenCLIP → SF3D/TripoSR → confidence → upload.
 
 The API process never imports these models. This file does, and only inside the stage functions.
 """
@@ -30,6 +30,26 @@ if not logger.handlers:
     logger.setLevel(logging.INFO)
 
 HEARTBEAT_SECONDS = 30
+BG_COLOR_WHITE = (255, 255, 255)
+
+
+def _parse_bg_color(raw: str | None) -> tuple[int, int, int]:
+    if not raw:
+        return (127, 127, 127)
+    val = raw.strip().lower()
+    if val == "white":
+        return BG_COLOR_WHITE
+    parts = [p.strip() for p in val.split(",")]
+    if len(parts) == 3:
+        try:
+            rgb = tuple(max(0, min(255, int(p))) for p in parts)
+            return (rgb[0], rgb[1], rgb[2])
+        except ValueError:
+            pass
+    return (127, 127, 127)
+
+
+BG_COLOR: tuple[int, int, int] = _parse_bg_color(os.environ.get("BG_COLOR"))
 
 
 def checkpoint_root(job_id) -> Path:
@@ -133,7 +153,7 @@ def warn_preprocessing(
     if busy_person or bg_edge >= 28.0:
         msg = (
             f"{prefix}image looks like a person in a busy scene "
-            f"(bg_edge_density={bg_edge:.1f}); TripoSR works best on a single isolated object with a plain background."
+            f"(bg_edge_density={bg_edge:.1f}); 3D reconstruction works best on a single isolated object with a plain background."
         )
         logger.warning(msg)
         warnings.append(msg)
@@ -142,7 +162,13 @@ def warn_preprocessing(
     return warnings
 
 
-def preprocess_image(image: bytes, remove_bg: bool = True, target_size: int = 512) -> tuple[bytes, dict]:
+def preprocess_image(
+    image: bytes,
+    remove_bg: bool = True,
+    target_size: int = 512,
+    debug_dir: Path | None = None,
+    bg_color: tuple[int, int, int] = BG_COLOR,
+) -> tuple[bytes, dict]:
     """Convert to RGB, optionally remove background, crop with margin, pad square, and LANCZOS-resize."""
     from PIL import Image
 
@@ -162,6 +188,9 @@ def preprocess_image(image: bytes, remove_bg: bool = True, target_size: int = 51
         with Image.open(io.BytesIO(cut_bytes)) as cut:
             rgba = cut.convert("RGBA")
             alpha = rgba.getchannel("A")
+            if debug_dir is not None:
+                debug_dir.mkdir(parents=True, exist_ok=True)
+                alpha.save(debug_dir / "rembg_alpha_mask.png", format="PNG")
             total_pixels = max(1, alpha.width * alpha.height)
             fg_pixels = sum(alpha.histogram()[129:])
             fg_ratio = round(fg_pixels / total_pixels, 4)
@@ -175,18 +204,22 @@ def preprocess_image(image: bytes, remove_bg: bool = True, target_size: int = 51
                 x1 = min(rgba.width, x1 + margin)
                 y1 = min(rgba.height, y1 + margin)
                 rgba = rgba.crop((x0, y0, x1, y1))
-            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg = Image.new("RGB", rgba.size, bg_color)
             bg.paste(rgba, mask=rgba.getchannel("A"))
             rgb = bg
 
     side = max(rgb.width, rgb.height)
-    square = Image.new("RGB", (side, side), (255, 255, 255))
+    square = Image.new("RGB", (side, side), bg_color)
     square.paste(rgb, ((side - rgb.width) // 2, (side - rgb.height) // 2))
     resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
     resized = square.resize((target_size, target_size), resample=resample)
 
     out = io.BytesIO()
     resized.save(out, format="PNG")
+    out_bytes = out.getvalue()
+    if debug_dir is not None:
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        (debug_dir / "input_after_bg.png").write_bytes(out_bytes)
     meta: dict = {
         "original_size": [orig_w, orig_h],
         "model_input_size": [target_size, target_size],
@@ -194,7 +227,7 @@ def preprocess_image(image: bytes, remove_bg: bool = True, target_size: int = 51
     if fg_ratio is not None:
         meta["foreground_ratio"] = fg_ratio
         meta["bg_edge_density"] = bg_edge_density
-    return out.getvalue(), meta
+    return out_bytes, meta
 
 
 def stage_removing_background(image: bytes, work: Path) -> bytes:
@@ -248,11 +281,97 @@ def _remap_dino_state_dict(ckpt: dict, target_keys: set[str]) -> dict:
     return remapped
 
 
-def stage_generating(image: bytes, work: Path) -> tuple[bytes, bytes, bytes]:
+_SF3D_MODEL = None
+_SF3D_DEVICE = None
+
+
+def _model_backend() -> str:
+    backend = os.environ.get("MODEL_BACKEND", "sf3d").strip().lower()
+    if backend not in ("sf3d", "triposr"):
+        raise ValueError(f"Unsupported MODEL_BACKEND={backend!r}; expected 'sf3d' or 'triposr'")
+    return backend
+
+
+def load_sf3d_model():
+    """Load and cache SF3D once per worker process, logging in via HF_TOKEN if set."""
+    global _SF3D_MODEL, _SF3D_DEVICE
+    if _SF3D_MODEL is not None:
+        return _SF3D_MODEL, _SF3D_DEVICE
+
+    import torch
+    from sf3d.system import SF3D
+
+    hf_token = os.environ.get("HF_TOKEN")
+    if hf_token:
+        from huggingface_hub import login
+
+        login(token=hf_token)
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model = SF3D.from_pretrained(
+        "stabilityai/stable-fast-3d",
+        config_name="config.yaml",
+        weight_name="model.safetensors",
+    )
+    model.to(device)
+    model.eval()
+    _SF3D_MODEL = model
+    _SF3D_DEVICE = device
+    logger.info("SF3D model loaded on %s", device)
+    return _SF3D_MODEL, _SF3D_DEVICE
+
+
+def _stage_generating_sf3d(image: bytes, work: Path) -> tuple[bytes, bytes, bytes]:
+    from contextlib import nullcontext
+
+    import torch
+    import trimesh
+    from PIL import Image
+
+    work.mkdir(parents=True, exist_ok=True)
+    model, device = load_sf3d_model()
+    pil_image = Image.open(io.BytesIO(image)).convert("RGB")
+    bake_resolution = int(os.environ.get("SF3D_TEXTURE_RESOLUTION", "1024"))
+    remesh_option = os.environ.get("SF3D_REMESH", "none")
+    target_vertex_count = int(os.environ.get("SF3D_VERTEX_COUNT", "-1"))
+
+    autocast_ctx = (
+        torch.autocast(device_type=device, dtype=torch.bfloat16)
+        if "cuda" in device
+        else nullcontext()
+    )
+    with torch.no_grad():
+        with autocast_ctx:
+            meshes, _glob_dict = model.run_image(
+                pil_image,
+                bake_resolution=bake_resolution,
+                remesh=remesh_option,
+                vertex_count=target_vertex_count,
+            )
+
+    mesh = meshes[0] if isinstance(meshes, list) else meshes
+    v_count = len(mesh.vertices) if hasattr(mesh, "vertices") else 0
+    bounds = mesh.bounds.tolist() if hasattr(mesh, "bounds") and mesh.bounds is not None else None
+    logger.info("SF3D mesh generated: vertices=%d bounds=%s", v_count, bounds)
+
+    glb_path = work / "model.glb"
+    mesh.export(str(glb_path), include_normals=True)
+    glb_bytes = glb_path.read_bytes()
+
+    # Convert GLB with trimesh if STL/OBJ are needed for download/export checks
+    loaded = trimesh.load(str(glb_path), force="mesh")
+    obj_path, stl_path = work / "model.obj", work / "model.stl"
+    loaded.export(str(obj_path))
+    loaded.export(str(stl_path))
+    return glb_bytes, obj_path.read_bytes(), stl_path.read_bytes()
+
+
+def _stage_generating_triposr(image: bytes, work: Path) -> tuple[bytes, bytes, bytes]:
     import torch
     from PIL import Image
     from tsr.system import TSR
 
+    work.mkdir(parents=True, exist_ok=True)
     mc_resolution = int(os.environ.get("MC_RESOLUTION", "256"))
     orig_load_state_dict = TSR.load_state_dict
 
@@ -270,11 +389,21 @@ def stage_generating(image: bytes, work: Path) -> tuple[bytes, bytes, bytes]:
     scene = model([Image.open(io.BytesIO(image)).convert("RGB")], device=model.device)
     meshes = model.extract_mesh(scene, True, resolution=mc_resolution)
     mesh = meshes[0]
+    v_count = len(mesh.vertices) if hasattr(mesh, "vertices") else 0
+    bounds = mesh.bounds.tolist() if hasattr(mesh, "bounds") and mesh.bounds is not None else None
+    logger.info("TripoSR mesh generated: vertices=%d bounds=%s", v_count, bounds)
     glb_path, obj_path, stl_path = work / "model.glb", work / "model.obj", work / "model.stl"
     mesh.export(str(glb_path))
     mesh.export(str(obj_path))
     mesh.export(str(stl_path))
     return glb_path.read_bytes(), obj_path.read_bytes(), stl_path.read_bytes()
+
+
+def stage_generating(image: bytes, work: Path) -> tuple[bytes, bytes, bytes]:
+    backend = _model_backend()
+    if backend == "triposr":
+        return _stage_generating_triposr(image, work)
+    return _stage_generating_sf3d(image, work)
 
 
 def stage_confidence(vertex_count: int, observed_ratio: float = 0.65) -> bytes:
@@ -286,6 +415,24 @@ def stage_confidence(vertex_count: int, observed_ratio: float = 0.65) -> bytes:
 
 def vertex_count_from_obj(obj: bytes) -> int:
     return sum(1 for line in obj.splitlines() if line.startswith(b"v "))
+
+
+def vertex_count_from_glb(glb: bytes, obj: bytes | None = None) -> int:
+    try:
+        import trimesh
+
+        loaded = trimesh.load(io.BytesIO(glb), file_type="glb")
+        if hasattr(loaded, "geometry") and isinstance(loaded.geometry, dict):
+            count = sum(len(g.vertices) for g in loaded.geometry.values() if hasattr(g, "vertices"))
+            if count > 0:
+                return count
+        if hasattr(loaded, "vertices"):
+            return len(loaded.vertices)
+    except Exception:
+        pass
+    if obj:
+        return vertex_count_from_obj(obj)
+    return 0
 
 
 def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gpu") -> None:
@@ -340,7 +487,7 @@ def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gp
         mask = _load_checkpoint(ckpt, "mask.png")
         if mask is None:
             if pipeline == "gpu":
-                mask, meta = preprocess_image(image, remove_bg=True)
+                mask, meta = preprocess_image(image, remove_bg=True, debug_dir=work)
                 warn_preprocessing(image, meta, job_id=job_id, check_clip=True)
                 _save_input_dims(meta)
             else:
@@ -392,7 +539,7 @@ def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gp
         start = timed("confidence")
         blob = _load_checkpoint(ckpt, "confidence.bin")
         if blob is None:
-            count = max(1, vertex_count_from_obj(obj))
+            count = max(1, vertex_count_from_glb(glb, obj))
             blob = stage_confidence(count)
             _save_checkpoint(ckpt, "confidence.bin", blob)
         upload("confidence.bin", blob)
@@ -454,6 +601,8 @@ def _beat_loop(db, job_id, worker_id, stop: threading.Event):
 
 
 def poll_forever(db, worker_id: str, backend: str, token: str, pipeline: str = "gpu", once: bool = False):
+    if pipeline == "gpu" and _model_backend() == "sf3d":
+        load_sf3d_model()
     while True:
         recover_stale(db)
         job = claim_job(db, worker_id)

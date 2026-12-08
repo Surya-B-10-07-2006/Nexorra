@@ -26,7 +26,7 @@ def code(source: str):
 # ── Cell 1 ── Header markdown ────────────────────────────────────────────────
 md(
     "# Nexorra GPU worker\n\n"
-    "Runs the full rembg → OpenCLIP → TripoSR pipeline and polls the Supabase jobs table.\n\n"
+    "Runs the full rembg → OpenCLIP → SF3D (Stable Fast 3D) pipeline and polls the Supabase jobs table.\n\n"
     "**Requirements**\n"
     "- Runtime → Change runtime type → **T4 GPU** (or better)\n"
     "- Run cells top-to-bottom.\n"
@@ -46,51 +46,64 @@ else:
 """
 )
 
-# ── Cell 3 ── Install base deps + clone TripoSR ───────────────────────────────
+# ── Cell 3 ── Install SF3D + pinned requirements ───────────────────────────────
 code(
     """\
-import os, subprocess, sys
+import os, shutil, subprocess, sys
 
 def pip(*args):
     subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *args])
 
-# Base deps (Pillow unpinned for Python 3.13 compatibility)
-pip("rembg[cpu]>=2.0.61", "open_clip_torch>=2.26.1",
-    "trimesh==4.0.5", "psycopg[binary,pool]",
-    "imageio", "scikit-build-core", "pybind11", "ninja")
+# SF3D prerequisites from README
+pip("-U", "setuptools==69.5.1", "wheel")
 
-# Clone TripoSR (idempotent; re-clone if an earlier attempt left an incomplete dir)
-if not os.path.isdir("/content/TripoSR/tsr"):
-    if os.path.isdir("/content/TripoSR"):
-        import shutil
-        shutil.rmtree("/content/TripoSR")
+# Clone Stable Fast 3D (idempotent; re-clone if an earlier attempt left an incomplete dir)
+if not os.path.isdir("/content/stable-fast-3d/sf3d"):
+    if os.path.isdir("/content/stable-fast-3d"):
+        shutil.rmtree("/content/stable-fast-3d")
     subprocess.check_call(["git", "clone", "--depth", "1",
-        "https://github.com/VAST-AI-Research/TripoSR.git", "/content/TripoSR"])
+        "https://github.com/Stability-AI/stable-fast-3d.git", "/content/stable-fast-3d"])
 
-# torchmcubes must be built against the already-installed torch
-pip("--no-build-isolation", "git+https://github.com/tatsy/torchmcubes.git")
+# Pinned SF3D requirements (from Stability-AI/stable-fast-3d/requirements.txt) + worker DB driver
+pip(
+    "einops==0.7.0",
+    "jaxtyping==0.2.31",
+    "omegaconf==2.3.0",
+    "transformers==4.42.3",
+    "open_clip_torch==2.24.0",
+    "trimesh==4.4.1",
+    "numpy==1.26.4",
+    "huggingface-hub==0.23.4",
+    "rembg[gpu]==2.0.57",
+    "pynanoinstantmeshes==0.0.3",
+    "gpytoolbox==0.2.0",
+    "/content/stable-fast-3d/texture_baker/",
+    "/content/stable-fast-3d/uv_unwrapper/",
+    "psycopg[binary,pool]",
+)
 
-print("base deps ready")
+print("SF3D dependencies ready")
 """
 )
 
-# ── Cell 4 ── Version pins ────────────────────────────────────────────────────
+# ── Cell 4 ── Version verification ────────────────────────────────────────────
 code(
     """\
-import subprocess, sys
-
-def pip(*args):
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *args])
-
-pip(
-    "transformers>=4.35.0",
-    "huggingface-hub>=0.20.0",
-    "omegaconf>=2.3.0",
-    "einops>=0.7.0",
-)
-
 import importlib.metadata
-for pkg in ("transformers", "huggingface_hub", "omegaconf", "einops"):
+
+for pkg in (
+    "einops",
+    "jaxtyping",
+    "omegaconf",
+    "transformers",
+    "open_clip_torch",
+    "trimesh",
+    "numpy",
+    "huggingface-hub",
+    "rembg",
+    "pynanoinstantmeshes",
+    "gpytoolbox",
+):
     try:
         ver = importlib.metadata.version(pkg)
     except importlib.metadata.PackageNotFoundError:
@@ -125,20 +138,41 @@ _secret("BACKEND_URL",
         "BACKEND_URL (tunnel URL, e.g. https://xxxx.trycloudflare.com): ")
 _secret("WORKER_TOKEN", "WORKER_TOKEN: ")
 
-os.environ.setdefault("MC_RESOLUTION", "256")
+os.environ.setdefault("MODEL_BACKEND", "sf3d")
 os.environ["WORKER_ID"] = "colab-t4"
 os.environ["NEXORRA_PIPELINE"] = "gpu"
 print("secrets loaded (values hidden)")
 """
 )
 
-# ── Cell 6 ── Load models ─────────────────────────────────────────────────────
+# ── Cell 6 ── Hugging Face login (HF_TOKEN) ───────────────────────────────────
+code(
+    """\
+import getpass, os
+from huggingface_hub import login
+
+try:
+    from google.colab import userdata
+    hf_token = userdata.get("HF_TOKEN") or ""
+except Exception:
+    hf_token = ""
+if not hf_token:
+    hf_token = os.environ.get("HF_TOKEN") or getpass.getpass("HF_TOKEN (Hugging Face read token): ").strip()
+if not hf_token:
+    raise RuntimeError("HF_TOKEN is required to access stabilityai/stable-fast-3d")
+os.environ["HF_TOKEN"] = hf_token
+login(token=hf_token)
+print("Hugging Face login OK")
+"""
+)
+
+# ── Cell 7 ── Load models ─────────────────────────────────────────────────────
 code(
     """\
 import sys, time, torch
 
-if "/content/TripoSR" not in sys.path:
-    sys.path.insert(0, "/content/TripoSR")
+if "/content/stable-fast-3d" not in sys.path:
+    sys.path.insert(0, "/content/stable-fast-3d")
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 print("device:", device)
@@ -158,78 +192,38 @@ _clip_model, _, _clip_preprocess = open_clip.create_model_and_transforms(
 _clip_model = _clip_model.to(device)
 print(f"OpenCLIP loaded in {time.perf_counter()-t0:.1f}s")
 
-# TripoSR — download config + weights and remap DINOv2 keys if running on newer transformers (4.5x+/5.x).
+# Stable Fast 3D
 t0 = time.perf_counter()
-import os
-from huggingface_hub import hf_hub_download
-from tsr.system import TSR
+from sf3d.system import SF3D
 
-def _remap_dino_state_dict(ckpt: dict, target_keys: set[str]) -> dict:
-    if (
-        "image_tokenizer.model.layers.0.attention.q_proj.weight" not in target_keys
-        or "image_tokenizer.model.encoder.layer.0.attention.attention.query.weight" not in ckpt
-    ):
-        return ckpt
-    replacements = [
-        (".attention.attention.query.", ".attention.q_proj."),
-        (".attention.attention.key.", ".attention.k_proj."),
-        (".attention.attention.value.", ".attention.v_proj."),
-        (".attention.output.dense.", ".attention.o_proj."),
-        (".intermediate.dense.", ".mlp.fc1."),
-        (".output.dense.", ".mlp.fc2."),
-    ]
-    remapped = {}
-    for k, v in ckpt.items():
-        nk = k
-        if nk.startswith("image_tokenizer.model.encoder.layer."):
-            nk = nk.replace("image_tokenizer.model.encoder.layer.", "image_tokenizer.model.layers.", 1)
-            for old, new in replacements:
-                nk = nk.replace(old, new)
-        remapped[nk] = v
-    return remapped
-
-HF_REVISION = "main"
-config_path = hf_hub_download("stabilityai/TripoSR", "config.yaml", revision=HF_REVISION)
-weight_path = hf_hub_download("stabilityai/TripoSR", "model.ckpt", revision=HF_REVISION)
-model_dir = os.path.dirname(config_path)
-
-_orig_load_state_dict = TSR.load_state_dict
-def _patched_load_state_dict(self, state_dict, strict=True, assign=False):
-    remapped = _remap_dino_state_dict(state_dict, set(self.state_dict().keys()))
-    return _orig_load_state_dict(self, remapped, strict=strict, assign=assign)
-
-TSR.load_state_dict = _patched_load_state_dict
-try:
-    _tsr_model = TSR.from_pretrained(
-        model_dir,
-        config_name=os.path.basename(config_path),
-        weight_name=os.path.basename(weight_path),
-    )
-finally:
-    TSR.load_state_dict = _orig_load_state_dict
-
-_tsr_model.renderer.set_chunk_size(8192)
-_tsr_model = _tsr_model.to(device)
-print(f"TripoSR loaded in {time.perf_counter()-t0:.1f}s on {device}")
+_sf3d_model = SF3D.from_pretrained(
+    "stabilityai/stable-fast-3d",
+    config_name="config.yaml",
+    weight_name="model.safetensors",
+)
+_sf3d_model.to(device)
+_sf3d_model.eval()
+print(f"SF3D loaded in {time.perf_counter()-t0:.1f}s on {device}")
 """
 )
 
-# ── Cell 7 ── Smoke test ──────────────────────────────────────────────────────
+# ── Cell 8 ── Smoke test ──────────────────────────────────────────────────────
 code(
     """\
 import io, os, sys, torch
+from contextlib import nullcontext
 from pathlib import Path
 from PIL import Image
 
-if "/content/TripoSR" not in sys.path:
-    sys.path.insert(0, "/content/TripoSR")
+if "/content/stable-fast-3d" not in sys.path:
+    sys.path.insert(0, "/content/stable-fast-3d")
 
 SAMPLE = Path("/content/sample.jpg")
 OUT_DIR = Path("/content/outputs")
 OUT_DIR.mkdir(exist_ok=True)
 
 if not SAMPLE.exists():
-    # Create a plain white 256×256 JPEG as a minimal stand-in
+    # Create a plain 256×256 JPEG as a minimal stand-in
     Image.new("RGB", (256, 256), (200, 200, 200)).save(str(SAMPLE))
     print("Created placeholder sample.jpg (upload a real photo for a meaningful test)")
 
@@ -242,21 +236,31 @@ with Image.open(io.BytesIO(cut)) as rgba:
     fg_ratio = sum(alpha.histogram()[129:]) / max(1, alpha.width * alpha.height)
 print(f"foreground ratio: {fg_ratio:.3f}")
 
-# --- TripoSR mesh ---
+# --- SF3D mesh ---
 device = "cuda" if torch.cuda.is_available() else "cpu"
-mc_res = int(os.environ.get("MC_RESOLUTION", "256"))
 
 with Image.open(io.BytesIO(cut)) as rgba:
-    bg = Image.new("RGB", rgba.size, (255, 255, 255))
+    bg = Image.new("RGB", rgba.size, (127, 127, 127))
     bg.paste(rgba, mask=rgba.getchannel("A"))
     rgb_img = bg
 
-scene = _tsr_model([rgb_img], device=device)
-meshes = _tsr_model.extract_mesh(scene, True, resolution=mc_res)
-mesh = meshes[0]
+autocast_ctx = (
+    torch.autocast(device_type=device, dtype=torch.bfloat16)
+    if "cuda" in device
+    else nullcontext()
+)
+with torch.no_grad():
+    with autocast_ctx:
+        meshes, _ = _sf3d_model.run_image(
+            rgb_img,
+            bake_resolution=1024,
+            remesh="none",
+            vertex_count=-1,
+        )
+mesh = meshes[0] if isinstance(meshes, list) else meshes
 
 glb_path = OUT_DIR / "smoke_test.glb"
-mesh.export(str(glb_path))
+mesh.export(str(glb_path), include_normals=True)
 
 vertex_count = len(mesh.vertices)
 print(f"mesh vertices : {vertex_count}")
@@ -265,12 +269,12 @@ print("smoke test PASSED")
 """
 )
 
-# ── Cell 8 ── Start worker ────────────────────────────────────────────────────
+# ── Cell 9 ── Start worker ────────────────────────────────────────────────────
 code(
     """\
 import sys, os
 
-for p in ["/content/nexorra/backend", "/content/nexorra/worker", "/content/TripoSR"]:
+for p in ["/content/nexorra/backend", "/content/nexorra/worker", "/content/stable-fast-3d"]:
     if p not in sys.path:
         sys.path.insert(0, p)
 
