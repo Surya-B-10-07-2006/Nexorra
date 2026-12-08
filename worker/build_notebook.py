@@ -52,10 +52,17 @@ code(
 import os, shutil, subprocess, sys
 
 def pip(*args):
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *args])
+    res = subprocess.run([sys.executable, "-m", "pip", "install", *args], text=True, capture_output=True)
+    if res.returncode != 0:
+        print(res.stdout)
+        print(res.stderr)
+        raise subprocess.CalledProcessError(res.returncode, res.args)
 
-# SF3D prerequisites from README
-pip("-U", "setuptools==69.5.1", "wheel")
+# SF3D prerequisites from README (skip setuptools pin on Python 3.13+ where distutils/pkg_resources differ)
+if sys.version_info < (3, 13):
+    pip("-U", "setuptools==69.5.1", "wheel")
+else:
+    pip("-U", "setuptools", "wheel", "scikit-build-core", "pybind11", "ninja")
 
 # Clone Stable Fast 3D (idempotent; re-clone if an earlier attempt left an incomplete dir)
 if not os.path.isdir("/content/stable-fast-3d/sf3d"):
@@ -64,22 +71,36 @@ if not os.path.isdir("/content/stable-fast-3d/sf3d"):
     subprocess.check_call(["git", "clone", "--depth", "1",
         "https://github.com/Stability-AI/stable-fast-3d.git", "/content/stable-fast-3d"])
 
-# Pinned SF3D requirements (from Stability-AI/stable-fast-3d/requirements.txt) + worker DB driver
-pip(
+# SF3D requirements (pinned to requirements.txt on Python <3.13; Python 3.13+ uses cp313-compatible floors)
+py313 = sys.version_info >= (3, 13)
+reqs = [
     "einops==0.7.0",
     "jaxtyping==0.2.31",
     "omegaconf==2.3.0",
-    "transformers==4.42.3",
-    "open_clip_torch==2.24.0",
+    "transformers>=4.46.0,<5.0" if py313 else "transformers==4.42.3",
+    "open_clip_torch>=2.26.1" if py313 else "open_clip_torch==2.24.0",
     "trimesh==4.4.1",
-    "numpy==1.26.4",
-    "huggingface-hub==0.23.4",
-    "rembg[gpu]==2.0.57",
-    "pynanoinstantmeshes==0.0.3",
-    "gpytoolbox==0.2.0",
+    "numpy>=2.1.0" if py313 else "numpy==1.26.4",
+    "huggingface-hub>=0.24.0,<1.0" if py313 else "huggingface-hub==0.23.4",
+    "rembg[cpu]>=2.0.61" if py313 else "rembg[gpu]==2.0.57",
+    "gpytoolbox>=0.3.5" if py313 else "gpytoolbox==0.2.0",
+    "psycopg[binary,pool]",
+]
+pip(*reqs)
+
+# pynanoinstantmeshes==0.0.3 has no Python 3.13 wheel (only used when remesh='quad')
+try:
+    pip("pynanoinstantmeshes==0.0.3")
+except subprocess.CalledProcessError:
+    if not py313:
+        raise
+    print("WARN: pynanoinstantmeshes==0.0.3 failed to build on Python 3.13 (remesh='none' does not need it)")
+
+# texture_baker and uv_unwrapper import torch in setup.py, so they require --no-build-isolation
+pip(
+    "--no-build-isolation",
     "/content/stable-fast-3d/texture_baker/",
     "/content/stable-fast-3d/uv_unwrapper/",
-    "psycopg[binary,pool]",
 )
 
 print("SF3D dependencies ready")
@@ -183,17 +204,22 @@ from rembg import new_session
 _rembg_session = new_session("u2net")
 print(f"rembg  loaded in {time.perf_counter()-t0:.1f}s")
 
-# OpenCLIP ViT-B-32
+# OpenCLIP ViT-B-32 (kept on CPU to save T4 VRAM for SF3D)
 t0 = time.perf_counter()
 import open_clip
 _clip_model, _, _clip_preprocess = open_clip.create_model_and_transforms(
     "ViT-B-32", pretrained="openai"
 )
-_clip_model = _clip_model.to(device)
-print(f"OpenCLIP loaded in {time.perf_counter()-t0:.1f}s")
+print(f"OpenCLIP loaded in {time.perf_counter()-t0:.1f}s (CPU)")
 
 # Stable Fast 3D
 t0 = time.perf_counter()
+import types
+try:
+    import pynanoinstantmeshes  # noqa: F401
+except ImportError:
+    sys.modules["pynanoinstantmeshes"] = types.ModuleType("pynanoinstantmeshes")
+
 from sf3d.system import SF3D
 
 _sf3d_model = SF3D.from_pretrained(
@@ -237,26 +263,77 @@ with Image.open(io.BytesIO(cut)) as rgba:
 print(f"foreground ratio: {fg_ratio:.3f}")
 
 # --- SF3D mesh ---
+import gc
+sys.last_traceback = None
+if "_clip_model" in globals():
+    _clip_model.cpu()
+gc.collect()
+
 device = "cuda" if torch.cuda.is_available() else "cpu"
+if torch.cuda.is_available():
+    torch.cuda.empty_cache()
+    print(f"VRAM before SF3D: {torch.cuda.memory_allocated() / 1024**3:.2f} GiB")
 
 with Image.open(io.BytesIO(cut)) as rgba:
-    bg = Image.new("RGB", rgba.size, (127, 127, 127))
-    bg.paste(rgba, mask=rgba.getchannel("A"))
-    rgb_img = bg
+    rgba_img = rgba.convert("RGBA")
 
+import torch.nn.functional as F
+
+use_bf16 = "cuda" in device and torch.cuda.get_device_capability()[0] >= 8
 autocast_ctx = (
-    torch.autocast(device_type=device, dtype=torch.bfloat16)
+    torch.autocast(
+        device_type=device,
+        dtype=torch.bfloat16 if use_bf16 else torch.float16,
+    )
     if "cuda" in device
     else nullcontext()
 )
-with torch.no_grad():
-    with autocast_ctx:
-        meshes, _ = _sf3d_model.run_image(
-            rgb_img,
-            bake_resolution=1024,
-            remesh="none",
-            vertex_count=-1,
+
+_orig_sdpa = F.scaled_dot_product_attention
+if "cuda" in device and not use_bf16:
+    def _t4_sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None):
+        out_dtype = q.dtype
+        q_fp16 = q.to(torch.float16).contiguous()
+        k_fp16 = k.to(torch.float16).contiguous()
+        v_fp16 = v.to(torch.float16).contiguous()
+        if attn_mask is None and not is_causal and q_fp16.shape[-2] > 1024:
+            chunks = [
+                _orig_sdpa(
+                    q_fp16[:, :, i : i + 1024, :],
+                    k_fp16,
+                    v_fp16,
+                    attn_mask=None,
+                    dropout_p=dropout_p,
+                    is_causal=False,
+                    scale=scale,
+                )
+                for i in range(0, q_fp16.shape[-2], 1024)
+            ]
+            return torch.cat(chunks, dim=-2).to(out_dtype)
+        out = _orig_sdpa(
+            q_fp16,
+            k_fp16,
+            v_fp16,
+            attn_mask=attn_mask,
+            dropout_p=dropout_p,
+            is_causal=is_causal,
+            scale=scale,
         )
+        return out.to(out_dtype)
+
+    F.scaled_dot_product_attention = _t4_sdpa
+
+try:
+    with torch.no_grad():
+        with autocast_ctx:
+            meshes, _ = _sf3d_model.run_image(
+                rgba_img,
+                bake_resolution=1024,
+                remesh="none",
+                vertex_count=-1,
+            )
+finally:
+    F.scaled_dot_product_attention = _orig_sdpa
 mesh = meshes[0] if isinstance(meshes, list) else meshes
 
 glb_path = OUT_DIR / "smoke_test.glb"
@@ -272,11 +349,19 @@ print("smoke test PASSED")
 # ── Cell 9 ── Start worker ────────────────────────────────────────────────────
 code(
     """\
-import sys, os
+import importlib, os, subprocess, sys
+
+REPO_URL = "https://github.com/Surya-B-10-07-2006/Nexorra.git"
+if not os.path.isfile("/content/nexorra/worker/nexorra_worker.py"):
+    subprocess.check_call(["git", "clone", "--depth", "1", REPO_URL, "/content/nexorra"])
+else:
+    subprocess.run(["git", "-C", "/content/nexorra", "pull", "--ff-only"], check=False)
 
 for p in ["/content/nexorra/backend", "/content/nexorra/worker", "/content/stable-fast-3d"]:
+    sys.path_importer_cache.pop(p, None)
     if p not in sys.path:
         sys.path.insert(0, p)
+importlib.invalidate_caches()
 
 from nexorra_worker import poll_forever
 from app.db import create_pool, select_database_url

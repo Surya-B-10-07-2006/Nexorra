@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Shell, useReady, useStudio } from "@/components/chrome";
-import { apiFetch, apiToken, rememberGpu } from "@/lib/api";
+import { apiFetch, apiToken, dataUrlToBlob, rememberGpu } from "@/lib/api";
 import {
   allJobs,
   allVersions,
@@ -171,7 +171,7 @@ function Dashboard() {
 
           const body = new FormData();
           for (const asset of savedAssets) {
-            const blob = await (await fetch(asset.dataUrl)).blob();
+            const blob = await dataUrlToBlob(asset.dataUrl);
             body.append("files", blob, asset.name.toLowerCase().endsWith(".png") ? asset.name : "photo.jpg");
           }
           const uploaded = (await apiFetch(`/projects/${created.id}/assets`, { method: "POST", body })) as {

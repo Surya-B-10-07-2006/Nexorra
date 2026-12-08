@@ -298,7 +298,15 @@ def load_sf3d_model():
     if _SF3D_MODEL is not None:
         return _SF3D_MODEL, _SF3D_DEVICE
 
+    import sys
+    import types
     import torch
+
+    try:
+        import pynanoinstantmeshes  # noqa: F401
+    except ImportError:
+        sys.modules["pynanoinstantmeshes"] = types.ModuleType("pynanoinstantmeshes")
+
     from sf3d.system import SF3D
 
     hf_token = os.environ.get("HF_TOKEN")
@@ -330,24 +338,80 @@ def _stage_generating_sf3d(image: bytes, work: Path) -> tuple[bytes, bytes, byte
 
     work.mkdir(parents=True, exist_ok=True)
     model, device = load_sf3d_model()
-    pil_image = Image.open(io.BytesIO(image)).convert("RGB")
+    with Image.open(io.BytesIO(image)) as raw_img:
+        if raw_img.mode == "RGBA":
+            pil_image = raw_img.copy()
+        else:
+            # preprocess_image outputs a 512x512 RGB PNG; SF3D requires RGBA with foreground alpha.
+            try:
+                from rembg import remove as rembg_remove
+
+                pil_image = rembg_remove(raw_img.convert("RGB")).convert("RGBA")
+            except Exception:
+                pil_image = raw_img.convert("RGBA")
     bake_resolution = int(os.environ.get("SF3D_TEXTURE_RESOLUTION", "1024"))
     remesh_option = os.environ.get("SF3D_REMESH", "none")
     target_vertex_count = int(os.environ.get("SF3D_VERTEX_COUNT", "-1"))
 
+    import torch.nn.functional as F
+
+    use_bf16 = "cuda" in device and torch.cuda.get_device_capability()[0] >= 8
     autocast_ctx = (
-        torch.autocast(device_type=device, dtype=torch.bfloat16)
+        torch.autocast(
+            device_type=device,
+            dtype=torch.bfloat16 if use_bf16 else torch.float16,
+        )
         if "cuda" in device
         else nullcontext()
     )
-    with torch.no_grad():
-        with autocast_ctx:
-            meshes, _glob_dict = model.run_image(
-                pil_image,
-                bake_resolution=bake_resolution,
-                remesh=remesh_option,
-                vertex_count=target_vertex_count,
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    orig_sdpa = F.scaled_dot_product_attention
+    if "cuda" in device and not use_bf16:
+        def _t4_sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None):
+            out_dtype = q.dtype
+            q_fp16 = q.to(torch.float16).contiguous()
+            k_fp16 = k.to(torch.float16).contiguous()
+            v_fp16 = v.to(torch.float16).contiguous()
+            if attn_mask is None and not is_causal and q_fp16.shape[-2] > 1024:
+                chunks = [
+                    orig_sdpa(
+                        q_fp16[:, :, i : i + 1024, :],
+                        k_fp16,
+                        v_fp16,
+                        attn_mask=None,
+                        dropout_p=dropout_p,
+                        is_causal=False,
+                        scale=scale,
+                    )
+                    for i in range(0, q_fp16.shape[-2], 1024)
+                ]
+                return torch.cat(chunks, dim=-2).to(out_dtype)
+            out = orig_sdpa(
+                q_fp16,
+                k_fp16,
+                v_fp16,
+                attn_mask=attn_mask,
+                dropout_p=dropout_p,
+                is_causal=is_causal,
+                scale=scale,
             )
+            return out.to(out_dtype)
+
+        F.scaled_dot_product_attention = _t4_sdpa
+
+    try:
+        with torch.no_grad():
+            with autocast_ctx:
+                meshes, _glob_dict = model.run_image(
+                    pil_image,
+                    bake_resolution=bake_resolution,
+                    remesh=remesh_option,
+                    vertex_count=target_vertex_count,
+                )
+    finally:
+        F.scaled_dot_product_attention = orig_sdpa
 
     mesh = meshes[0] if isinstance(meshes, list) else meshes
     v_count = len(mesh.vertices) if hasattr(mesh, "vertices") else 0
