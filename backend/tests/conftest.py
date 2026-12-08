@@ -448,10 +448,12 @@ def pg_pool():
         from app.db import create_pool
 
         pool = create_pool(test_url)
+        stub = Path(__file__).resolve().parent / "supabase_auth_stub.sql"
         m1 = Path(__file__).resolve().parents[1] / "migrations" / "0001_init.sql"
         m2 = Path(__file__).resolve().parents[1] / "migrations" / "0002_supabase_auth.sql"
         with pool.connection() as conn:
             with conn.cursor() as cur:
+                cur.execute(stub.read_text(encoding="utf-8"))
                 cur.execute(m1.read_text(encoding="utf-8"))
                 cur.execute(m2.read_text(encoding="utf-8"))
                 cur.execute("TRUNCATE profiles, projects, assets, jobs, versions CASCADE")
