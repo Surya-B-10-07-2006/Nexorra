@@ -2,7 +2,7 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { Shell, useReady, useStudio } from "@/components/chrome";
 import { apiBaseUrl, apiFetch, apiToken, downloadServerExport, lastGpu } from "@/lib/api";
-import { resolveActiveJobId } from "@/lib/gpu-flow";
+import { pollJobUntilDone, resolveActiveJobId, type JobPollView } from "@/lib/gpu-flow";
 import {
   currentUser,
   downloadText,
@@ -88,30 +88,17 @@ function ModelPage() {
         return;
       }
 
-      for (let i = 0; i < 60 && !cancelled; i++) {
-        try {
-          const view = (await apiFetch(`/jobs/${activeJobId}`)) as {
-            status: string;
-            stage: string;
-            percent: number;
-            error?: string;
-          };
-          if (cancelled) return;
-          setJobStatus(`${view.stage} · ${view.percent}% · ${view.status}`);
-          if (view.status === "done") {
-            await loadGlb();
-            return;
-          }
-          if (view.status === "failed") {
-            setJobError(`Failed at stage "${view.stage}": ${view.error || "Worker job failed."}`);
-            return;
-          }
-        } catch (e) {
-          if (!cancelled) setJobError(e instanceof Error ? e.message : "Could not poll job.");
-          return;
-        }
-        await new Promise((r) => setTimeout(r, 2000));
-      }
+      await pollJobUntilDone({
+        fetchJob: () => apiFetch(`/jobs/${activeJobId}`) as Promise<JobPollView>,
+        loadGlb,
+        onStatus: (status) => {
+          if (!cancelled) setJobStatus(status);
+        },
+        onError: (err) => {
+          if (!cancelled) setJobError(err);
+        },
+        isCancelled: () => cancelled,
+      });
     }
 
     void pollAndLoad();

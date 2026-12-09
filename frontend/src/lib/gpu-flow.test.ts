@@ -3,8 +3,13 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  formatElapsed,
   formatGlbLoadError,
   gpuModelUrl,
+  POLL_FAST_INTERVAL_MS,
+  POLL_MAX_DURATION_MS,
+  POLL_SLOW_INTERVAL_MS,
+  pollJobUntilDone,
   resolveActiveJobId,
   shouldRenderBrowserEstimate,
 } from "./gpu-flow.ts";
@@ -61,5 +66,90 @@ describe("viewer GLB error & browser-estimate fallback", () => {
     );
     assert.match(viewerSrc, /onError\(formatGlbLoadError\(err\)\)/);
     assert.match(viewerSrc, /role="alert"[\s\S]*\{loadError\}/);
+  });
+});
+
+describe("model job polling", () => {
+  it("continues polling past 60 iterations while running and calls loadGlb only when done", async () => {
+    let clock = 0;
+    let polls = 0;
+    let loadCalls = 0;
+    const sleeps: number[] = [];
+    const statuses: string[] = [];
+    const errors: string[] = [];
+
+    await pollJobUntilDone({
+      fetchJob: async () => {
+        polls += 1;
+        if (polls <= 70) {
+          return { status: "running", stage: "generating", percent: 55 };
+        }
+        return { status: "done", stage: "uploading", percent: 100 };
+      },
+      loadGlb: async () => {
+        loadCalls += 1;
+      },
+      onStatus: (s) => statuses.push(s),
+      onError: (e) => errors.push(e),
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+      },
+      now: () => clock,
+    });
+
+    assert.equal(polls, 71);
+    assert.equal(loadCalls, 1);
+    assert.deepEqual(errors, []);
+    assert.equal(sleeps[0], POLL_FAST_INTERVAL_MS);
+    assert.equal(sleeps[sleeps.length - 1], POLL_SLOW_INTERVAL_MS);
+    assert.match(statuses[statuses.length - 1], /uploading · 100% · done · /);
+    assert.equal(formatElapsed(65_000), "1m 05s");
+  });
+
+  it("loads GLB immediately when job is already done on first poll", async () => {
+    let loadCalls = 0;
+    const sleeps: number[] = [];
+
+    await pollJobUntilDone({
+      fetchJob: async () => ({ status: "done", stage: "uploading", percent: 100 }),
+      loadGlb: async () => {
+        loadCalls += 1;
+      },
+      onStatus: () => {},
+      onError: () => {},
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      now: () => 0,
+    });
+
+    assert.equal(loadCalls, 1);
+    assert.equal(sleeps.length, 0);
+  });
+
+  it("shows still-running message after 15 minutes without marking failed", async () => {
+    let clock = 0;
+    let loadCalls = 0;
+    const statuses: string[] = [];
+    const errors: string[] = [];
+
+    await pollJobUntilDone({
+      fetchJob: async () => ({ status: "running", stage: "generating", percent: 55 }),
+      loadGlb: async () => {
+        loadCalls += 1;
+      },
+      onStatus: (s) => statuses.push(s),
+      onError: (e) => errors.push(e),
+      sleep: async (ms) => {
+        clock += ms;
+      },
+      now: () => clock,
+      maxDurationMs: POLL_MAX_DURATION_MS,
+    });
+
+    assert.equal(loadCalls, 0);
+    assert.deepEqual(errors, []);
+    assert.equal(statuses[statuses.length - 1], "Still running. Reload this page or open it from History.");
   });
 });
