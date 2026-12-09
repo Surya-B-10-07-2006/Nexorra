@@ -1,6 +1,6 @@
-"""Kaggle Notebooks GPU worker. Claims Postgres jobs and runs rembg → OpenCLIP → SF3D/TripoSR → confidence → upload.
+"""Kaggle Notebooks GPU worker. Claims Postgres jobs and runs rembg → OpenCLIP → ImageTo3DProvider → confidence → upload.
 
-The API process never imports these models. This file does, and only inside the stage functions.
+The API process never imports these models. Model backends are loaded lazily via providers.get_provider().
 """
 
 from __future__ import annotations
@@ -284,221 +284,18 @@ def stage_recognizing(image: bytes) -> tuple[str, float]:
     return labels[index], float(probs[index])
 
 
-def _remap_dino_state_dict(ckpt: dict, target_keys: set[str]) -> dict:
-    if (
-        "image_tokenizer.model.layers.0.attention.q_proj.weight" not in target_keys
-        or "image_tokenizer.model.encoder.layer.0.attention.attention.query.weight" not in ckpt
-    ):
-        return ckpt
-    replacements = [
-        (".attention.attention.query.", ".attention.q_proj."),
-        (".attention.attention.key.", ".attention.k_proj."),
-        (".attention.attention.value.", ".attention.v_proj."),
-        (".attention.output.dense.", ".attention.o_proj."),
-        (".intermediate.dense.", ".mlp.fc1."),
-        (".output.dense.", ".mlp.fc2."),
-    ]
-    remapped = {}
-    for k, v in ckpt.items():
-        nk = k
-        if nk.startswith("image_tokenizer.model.encoder.layer."):
-            nk = nk.replace("image_tokenizer.model.encoder.layer.", "image_tokenizer.model.layers.", 1)
-            for old, new in replacements:
-                nk = nk.replace(old, new)
-        remapped[nk] = v
-    return remapped
-
-
-_SF3D_MODEL = None
-_SF3D_DEVICE = None
-
-
-def _model_backend() -> str:
-    backend = os.environ.get("MODEL_BACKEND", "sf3d").strip().lower()
-    if backend not in ("sf3d", "triposr"):
-        raise ValueError(f"Unsupported MODEL_BACKEND={backend!r}; expected 'sf3d' or 'triposr'")
-    return backend
-
-
-def load_sf3d_model():
-    """Load and cache SF3D once per worker process, logging in via HF_TOKEN if set."""
-    global _SF3D_MODEL, _SF3D_DEVICE
-    if _SF3D_MODEL is not None:
-        return _SF3D_MODEL, _SF3D_DEVICE
-
-    import sys
-    import types
-    import torch
-
+def _get_provider(name: str | None = None):
     try:
-        import pynanoinstantmeshes  # noqa: F401
+        from providers import get_provider
     except ImportError:
-        sys.modules["pynanoinstantmeshes"] = types.ModuleType("pynanoinstantmeshes")
-
-    from sf3d.system import SF3D
-
-    hf_token = os.environ.get("HF_TOKEN")
-    if hf_token:
-        from huggingface_hub import login
-
-        login(token=hf_token)
-
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = SF3D.from_pretrained(
-        "stabilityai/stable-fast-3d",
-        config_name="config.yaml",
-        weight_name="model.safetensors",
-    )
-    model.to(device)
-    model.eval()
-    _SF3D_MODEL = model
-    _SF3D_DEVICE = device
-    logger.info("SF3D model loaded on %s", device)
-    return _SF3D_MODEL, _SF3D_DEVICE
+        from worker.providers import get_provider
+    return get_provider(name)
 
 
-def _stage_generating_sf3d(image: bytes, work: Path) -> tuple[bytes, bytes, bytes]:
-    from contextlib import nullcontext
-
-    import torch
-    import trimesh
-    from PIL import Image
-
-    work.mkdir(parents=True, exist_ok=True)
-    model, device = load_sf3d_model()
-    with Image.open(io.BytesIO(image)) as raw_img:
-        pil_image = raw_img.convert("RGBA")
-    bake_resolution = int(os.environ.get("SF3D_TEXTURE_RESOLUTION", "1024"))
-    remesh_option = os.environ.get("SF3D_REMESH", "none")
-    target_vertex_count = int(os.environ.get("SF3D_VERTEX_COUNT", "-1"))
-
-    import torch.nn.functional as F
-
-    # T4 (sm_75) lacks native bfloat16; run SF3D in float32 (nullcontext) so TextureBaker/albedo
-    # keep full dynamic range without float16 texture degradation, while _t4_sdpa chunks attention in fp16.
-    use_bf16 = "cuda" in device and torch.cuda.get_device_capability()[0] >= 8
-    autocast_ctx = (
-        torch.autocast(device_type=device, dtype=torch.bfloat16)
-        if use_bf16
-        else nullcontext()
-    )
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-
-    orig_sdpa = F.scaled_dot_product_attention
-    if "cuda" in device and not use_bf16:
-        def _t4_sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None):
-            out_dtype = q.dtype
-            q_fp16 = q.to(torch.float16).contiguous()
-            k_fp16 = k.to(torch.float16).contiguous()
-            v_fp16 = v.to(torch.float16).contiguous()
-            if attn_mask is None and not is_causal and q_fp16.shape[-2] > 1024:
-                chunks = [
-                    orig_sdpa(
-                        q_fp16[:, :, i : i + 1024, :],
-                        k_fp16,
-                        v_fp16,
-                        attn_mask=None,
-                        dropout_p=dropout_p,
-                        is_causal=False,
-                        scale=scale,
-                    )
-                    for i in range(0, q_fp16.shape[-2], 1024)
-                ]
-                return torch.cat(chunks, dim=-2).to(out_dtype)
-            out = orig_sdpa(
-                q_fp16,
-                k_fp16,
-                v_fp16,
-                attn_mask=attn_mask,
-                dropout_p=dropout_p,
-                is_causal=is_causal,
-                scale=scale,
-            )
-            return out.to(out_dtype)
-
-        F.scaled_dot_product_attention = _t4_sdpa
-
-    try:
-        with torch.no_grad():
-            with autocast_ctx:
-                meshes, _glob_dict = model.run_image(
-                    pil_image,
-                    bake_resolution=bake_resolution,
-                    remesh=remesh_option,
-                    vertex_count=target_vertex_count,
-                )
-    finally:
-        F.scaled_dot_product_attention = orig_sdpa
-
-    mesh = meshes[0] if isinstance(meshes, list) else meshes
-    if os.environ.get("SF3D_SMOOTH", "1") == "1" and hasattr(mesh, "vertices") and len(mesh.vertices) > 0:
-        try:
-            import trimesh.smoothing as _tsmooth
-
-            _tsmooth.filter_taubin(mesh, lamb=0.5, nu=-0.53, iterations=5)
-        except Exception as smooth_exc:
-            logger.warning("Taubin smoothing skipped: %s", smooth_exc)
-    v_count = len(mesh.vertices) if hasattr(mesh, "vertices") else 0
-    bounds = mesh.bounds.tolist() if hasattr(mesh, "bounds") and mesh.bounds is not None else None
-    logger.info("SF3D mesh generated: vertices=%d bounds=%s", v_count, bounds)
-
-    glb_path = work / "model.glb"
-    mesh.export(str(glb_path), include_normals=True)
-    glb_bytes = glb_path.read_bytes()
-
-    # Convert GLB with trimesh if STL/OBJ are needed for download/export checks
-    loaded = trimesh.load(str(glb_path), force="mesh")
-    obj_path, stl_path = work / "model.obj", work / "model.stl"
-    loaded.export(str(obj_path))
-    loaded.export(str(stl_path))
-    return glb_bytes, obj_path.read_bytes(), stl_path.read_bytes()
-
-
-def _stage_generating_triposr(image: bytes, work: Path) -> tuple[bytes, bytes, bytes]:
-    import torch
-    from PIL import Image
-    from tsr.system import TSR
-
-    work.mkdir(parents=True, exist_ok=True)
-    mc_resolution = int(os.environ.get("MC_RESOLUTION", "256"))
-    orig_load_state_dict = TSR.load_state_dict
-
-    def patched_load_state_dict(self, state_dict, strict=True, assign=False):
-        remapped = _remap_dino_state_dict(state_dict, set(self.state_dict().keys()))
-        return orig_load_state_dict(self, remapped, strict=strict, assign=assign)
-
-    TSR.load_state_dict = patched_load_state_dict
-    try:
-        model = TSR.from_pretrained("stabilityai/TripoSR", config_name="config.yaml", weight_name="model.ckpt")
-    finally:
-        TSR.load_state_dict = orig_load_state_dict
-    model.renderer.set_chunk_size(8192)
-    model.to("cuda" if torch.cuda.is_available() else "cpu")
-    with Image.open(io.BytesIO(image)) as raw_img:
-        if raw_img.mode == "RGBA":
-            rgb_img = Image.new("RGB", raw_img.size, BG_COLOR)
-            rgb_img.paste(raw_img, mask=raw_img.getchannel("A"))
-        else:
-            rgb_img = raw_img.convert("RGB")
-    scene = model([rgb_img], device=model.device)
-    meshes = model.extract_mesh(scene, True, resolution=mc_resolution)
-    mesh = meshes[0]
-    v_count = len(mesh.vertices) if hasattr(mesh, "vertices") else 0
-    bounds = mesh.bounds.tolist() if hasattr(mesh, "bounds") and mesh.bounds is not None else None
-    logger.info("TripoSR mesh generated: vertices=%d bounds=%s", v_count, bounds)
-    glb_path, obj_path, stl_path = work / "model.glb", work / "model.obj", work / "model.stl"
-    mesh.export(str(glb_path))
-    mesh.export(str(obj_path))
-    mesh.export(str(stl_path))
-    return glb_path.read_bytes(), obj_path.read_bytes(), stl_path.read_bytes()
-
-
-def stage_generating(image: bytes, work: Path) -> tuple[bytes, bytes, bytes]:
-    backend = _model_backend()
-    if backend == "triposr":
-        return _stage_generating_triposr(image, work)
-    return _stage_generating_sf3d(image, work)
+def stage_generating(image: bytes, work: Path, provider=None) -> tuple[bytes, bytes, bytes]:
+    active = provider or _get_provider()
+    result = active.generate(image, work, bg_color=BG_COLOR)
+    return result.glb_bytes, result.obj_bytes, result.stl_bytes
 
 
 def stage_confidence(vertex_count: int, observed_ratio: float = 0.65) -> bytes:
@@ -867,8 +664,8 @@ def _beat_loop(db, job_id, worker_id, stop: threading.Event):
 def poll_forever(db, worker_id: str, backend: str, token: str, pipeline: str = "gpu", once: bool = False):
     if not once and backend.startswith(("http://", "https://")):
         preflight_backend(backend, token)
-    if pipeline == "gpu" and _model_backend() == "sf3d":
-        load_sf3d_model()
+    if pipeline == "gpu":
+        _get_provider().load()
     while True:
         recover_stale(db)
         job = claim_job(db, worker_id)

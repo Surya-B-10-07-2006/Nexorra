@@ -68,7 +68,7 @@ const FEATURES = [
   {
     title: "Async GPU Worker",
     badge: "worker/",
-    body: "Runs SF3D (or TripoSR), rembg, and OpenCLIP on Kaggle Notebooks T4 GPU (or local GPU) via an API tunnel, reporting stage-by-stage progress.",
+    body: "Runs TripoSR (via ImageTo3DProvider), rembg, and OpenCLIP on Kaggle Notebooks T4 GPU (or local GPU) via an API tunnel, reporting stage-by-stage progress.",
     Icon: Cpu,
   },
   {
@@ -332,8 +332,9 @@ function Home() {
                 <p className="text-xs font-semibold uppercase tracking-wider text-primary">Transparency</p>
                 <h2 className="mt-2 text-3xl font-semibold text-fg sm:text-4xl">Honest project status</h2>
                 <p className="mt-3 text-muted">
-                  3D reconstruction runs asynchronously on the GPU worker (Stable Fast 3D by default, with TripoSR
-                  available via <code className="rounded bg-surface-2 px-1.5 py-0.5 text-xs">MODEL_BACKEND</code>).
+                  3D reconstruction runs asynchronously on the GPU worker (TripoSR by default via the{" "}
+                  <code className="rounded bg-surface-2 px-1.5 py-0.5 text-xs">ImageTo3DProvider</code> interface,
+                  configured with <code className="rounded bg-surface-2 px-1.5 py-0.5 text-xs">MODEL_BACKEND</code>).
                 </p>
               </div>
             </Reveal>

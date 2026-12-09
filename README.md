@@ -28,8 +28,9 @@ Nexorra/
 │   │   └── services/          # job_queue, storage, auth, meshops, scoring, limits
 │   ├── migrations/            # Postgres schema & Supabase RLS migrations
 │   └── tests/                 # pytest suite
-└── worker/                    # GPU reconstruction worker (SF3D default, TripoSR optional)
-    ├── nexorra_worker.py      # rembg -> OpenCLIP -> SF3D/TripoSR -> confidence -> upload
+└── worker/                    # Model-independent GPU worker (TripoSR active, SF3D disabled)
+    ├── nexorra_worker.py      # rembg -> OpenCLIP -> ImageTo3DProvider -> confidence -> upload
+    ├── providers/             # ImageTo3DProvider interface, factory, TripoSRProvider, SF3D
     ├── build_notebook.py      # Generates colab_worker.ipynb (optional notebook)
     └── colab_worker.ipynb     # Optional T4 GPU worker notebook
 ```
@@ -100,13 +101,13 @@ Copy `.env.example` to `.env` at the repo root (`.env` is gitignored and never c
    ```
 3. Copy the HTTPS tunnel URL to `PUBLIC_BACKEND_URL` in `backend/.env` (or root `.env`) and to `BACKEND_URL` in Kaggle **Add-ons → Secrets** (alongside `DATABASE_URL`, `WORKER_TOKEN`, and `HF_TOKEN`).
 4. Open `<PUBLIC_BACKEND_URL>/health` in a browser first and confirm it returns `{"ok": true}` (not Vite's `"Blocked request"` page).
-5. Create a Kaggle Notebook with **Accelerator: GPU T4 x2** and **Internet: On**, clone this repo + `Stability-AI/stable-fast-3d`, and run `nexorra_worker.poll_forever(...)`.
+5. Create a Kaggle Notebook with **Accelerator: GPU T4 x2** and **Internet: On**, clone this repo + `VAST-AI-Research/TripoSR`, set `MODEL_BACKEND=triposr`, and run `nexorra_worker.poll_forever(...)`.
 
 ## Known Limits
 
 - When `STORAGE_BACKEND=local`, outputs are stored on the local disk (`STORAGE_ROOT`). Use `STORAGE_BACKEND=supabase` for cloud object storage.
 - The Kaggle GPU worker depends on the tunnel (`PUBLIC_BACKEND_URL`). If the tunnel URL changes, update `BACKEND_URL` in your Kaggle Secrets.
-- Real 3D reconstruction (`SF3D` / `TripoSR` / `rembg` / `OpenCLIP`) requires a GPU worker (`MODEL_BACKEND=sf3d` by default, or `MODEL_BACKEND=triposr`).
+- Real 3D reconstruction (`TripoSR` / `rembg` / `OpenCLIP`) requires a GPU worker (`MODEL_BACKEND=triposr` by default; `sf3d` provider is registered but disabled unless `SF3D_ENABLED=1`).
 - Single-view reconstruction cannot directly observe occluded cavities (such as the deep inside of a mug from a side angle); unseen surfaces are AI-inferred and highlighted as inferred in the confidence overlay.
 
 ## Tests
