@@ -143,7 +143,11 @@ def test_generate_returns_job_id_and_serves_glb(tmp_path, db):
     assert finished["stage"] == "uploading"
     body = client.get(f"/assets/{ASSET_ID}/model", headers=headers)
     assert body.status_code == 200
-    assert body.content.startswith(b"glTF")
+    assert body.content[:4] == b"glTF"
+    import io as _io
+    import trimesh as _trimesh
+    parsed = _trimesh.load(_io.BytesIO(body.content), file_type="glb")
+    assert parsed is not None
     conf = client.get(f"/assets/{ASSET_ID}/confidence", headers=headers)
     assert conf.status_code == 200
     assert len(conf.content) == 12

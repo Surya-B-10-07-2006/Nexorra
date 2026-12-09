@@ -14,6 +14,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Shell, useReady, useStudio } from "@/components/chrome";
 import { apiFetch, apiToken, dataUrlToBlob, rememberGpu } from "@/lib/api";
+import { gpuModelUrl } from "@/lib/gpu-flow";
 import {
   allJobs,
   allVersions,
@@ -181,6 +182,8 @@ function Dashboard() {
           if (assetId) {
             const queued = (await apiFetch(`/assets/${assetId}/generate`, { method: "POST" })) as { job_id: string };
             rememberGpu(assetId, queued.job_id);
+            window.location.assign(gpuModelUrl(assetId, queued.job_id));
+            return;
           }
           setUploadProgress(100);
           setUploadNotice("Photos uploaded and GPU reconstruction queued.");

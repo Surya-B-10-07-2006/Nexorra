@@ -2,6 +2,7 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { Shell, useReady, useStudio } from "@/components/chrome";
 import { apiBaseUrl, apiFetch, apiToken, downloadServerExport, lastGpu } from "@/lib/api";
+import { resolveActiveJobId } from "@/lib/gpu-flow";
 import {
   currentUser,
   downloadText,
@@ -44,7 +45,9 @@ function ModelPage() {
   const checks = exportCheck(format, user?.units ?? "cm");
   const siblings = version ? projectVersions(version.projectId) : [];
 
-  const activeAssetId = assetFromSearch || (!version ? lastGpu()?.assetId ?? "" : "");
+  const storedGpu = !version ? lastGpu() : null;
+  const activeAssetId = assetFromSearch || storedGpu?.assetId || "";
+  const activeJobId = resolveActiveJobId(jobFromSearch, storedGpu?.jobId);
 
   useEffect(() => {
     if (!activeAssetId) return;
@@ -76,7 +79,7 @@ function ModelPage() {
 
     async function pollAndLoad() {
       setJobError("");
-      if (!jobFromSearch) {
+      if (!activeJobId) {
         try {
           await loadGlb();
         } catch (e) {
@@ -87,7 +90,7 @@ function ModelPage() {
 
       for (let i = 0; i < 60 && !cancelled; i++) {
         try {
-          const view = (await apiFetch(`/jobs/${jobFromSearch}`)) as {
+          const view = (await apiFetch(`/jobs/${activeJobId}`)) as {
             status: string;
             stage: string;
             percent: number;
@@ -115,7 +118,7 @@ function ModelPage() {
     return () => {
       cancelled = true;
     };
-  }, [activeAssetId, jobFromSearch]);
+  }, [activeAssetId, activeJobId]);
 
   async function downloadServerGlb() {
     const assetId = activeAssetId || lastGpu()?.assetId;

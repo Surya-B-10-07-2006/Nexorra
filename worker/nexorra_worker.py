@@ -589,9 +589,16 @@ def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gp
             if pipeline == "gpu":
                 glb, obj, stl = stage_generating(mask, work)
             else:
+                import trimesh as _trimesh
+                _mesh = _trimesh.Trimesh(
+                    vertices=[[0, 0, 0], [1, 0, 0], [0, 1, 0]],
+                    faces=[[0, 1, 2]],
+                )
+                _buf = io.BytesIO()
+                _mesh.export(_buf, file_type="glb")
+                glb = _buf.getvalue()
                 obj = b"o nexorra\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
-                stl = b"solid nexorra\nendsolid nexorra\n"
-                glb = b"glTF" + obj
+                stl = b"solid nexorra\nfacet normal 0 0 1\n outer loop\n  vertex 0 0 0\n  vertex 1 0 0\n  vertex 0 1 0\n endloop\nendfacet\nendsolid nexorra\n"
             _save_checkpoint(ckpt, "model.glb", glb)
             _save_checkpoint(ckpt, "model.obj", obj)
             _save_checkpoint(ckpt, "model.stl", stl)

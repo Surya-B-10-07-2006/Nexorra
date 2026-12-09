@@ -4,9 +4,10 @@ import { useEffect, useMemo, useState } from "react";
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import type { MeshData, Material } from "@/lib/studio";
+import { formatGlbLoadError, shouldRenderBrowserEstimate } from "@/lib/gpu-flow";
 import { useTheme } from "@/lib/theme";
 
-function GlbScene({ glbData }: { glbData: ArrayBuffer }) {
+function GlbScene({ glbData, onError }: { glbData: ArrayBuffer; onError: (message: string) => void }) {
   const [scene, setScene] = useState<THREE.Group | null>(null);
 
   useEffect(() => {
@@ -67,13 +68,15 @@ function GlbScene({ glbData }: { glbData: ArrayBuffer }) {
         setScene(root);
       },
       (err) => {
+        if (cancelled) return;
         console.error("Failed to parse GLB:", err);
+        onError(formatGlbLoadError(err));
       },
     );
     return () => {
       cancelled = true;
     };
-  }, [glbData]);
+  }, [glbData, onError]);
 
   return scene ? <primitive object={scene} /> : null;
 }
@@ -93,6 +96,11 @@ export function ModelViewer({
 }) {
   const { resolvedTheme } = useTheme();
   const viewerBg = resolvedTheme === "dark" ? "#0e0e12" : "#eef2f6";
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setLoadError(null);
+  }, [glbData]);
 
   const geometry = useMemo(() => {
     if (!mesh) return null;
@@ -115,36 +123,46 @@ export function ModelViewer({
   }, [geometry]);
 
   return (
-    <Canvas camera={{ position: [2.2, 1.2, 2.4], fov: 42 }} dpr={[1, 2]} gl={{ antialias: true }}>
-      <color attach="background" args={[viewerBg]} />
-      <ambientLight intensity={0.45} />
-      <directionalLight position={[3, 4, 2]} intensity={1.3} />
-      <directionalLight position={[-2, 1, -2]} intensity={0.35} />
-      {glbData ? (
-        <GlbScene glbData={glbData} />
-      ) : observed && geometry ? (
-        <>
-          <mesh geometry={observed}>
-            <meshStandardMaterial
-              color={confidenceOverlay ? "#ffffff" : material.tint}
-              vertexColors={confidenceOverlay}
-              roughness={material.roughness}
-              metalness={material.metalness}
-            />
-          </mesh>
-          <mesh geometry={geometry} scale={1.012}>
-            <meshStandardMaterial
-              color="#5eead4"
-              transparent
-              opacity={0.08 + ghost * 0.42}
-              roughness={0.25}
-              metalness={0.05}
-              depthWrite={false}
-            />
-          </mesh>
-        </>
+    <div className="relative h-full w-full">
+      <Canvas camera={{ position: [2.2, 1.2, 2.4], fov: 42 }} dpr={[1, 2]} gl={{ antialias: true }}>
+        <color attach="background" args={[viewerBg]} />
+        <ambientLight intensity={0.45} />
+        <directionalLight position={[3, 4, 2]} intensity={1.3} />
+        <directionalLight position={[-2, 1, -2]} intensity={0.35} />
+        {glbData ? (
+          <GlbScene glbData={glbData} onError={setLoadError} />
+        ) : shouldRenderBrowserEstimate(glbData, Boolean(observed && geometry)) && observed && geometry ? (
+          <>
+            <mesh geometry={observed}>
+              <meshStandardMaterial
+                color={confidenceOverlay ? "#ffffff" : material.tint}
+                vertexColors={confidenceOverlay}
+                roughness={material.roughness}
+                metalness={material.metalness}
+              />
+            </mesh>
+            <mesh geometry={geometry} scale={1.012}>
+              <meshStandardMaterial
+                color="#5eead4"
+                transparent
+                opacity={0.08 + ghost * 0.42}
+                roughness={0.25}
+                metalness={0.05}
+                depthWrite={false}
+              />
+            </mesh>
+          </>
+        ) : null}
+        <OrbitControls enablePan makeDefault />
+      </Canvas>
+      {loadError ? (
+        <div
+          role="alert"
+          className="absolute inset-0 flex items-center justify-center bg-bg/85 p-6 text-center text-sm text-danger"
+        >
+          {loadError}
+        </div>
       ) : null}
-      <OrbitControls enablePan makeDefault />
-    </Canvas>
+    </div>
   );
 }
