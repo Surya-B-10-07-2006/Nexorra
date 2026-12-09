@@ -689,46 +689,136 @@ def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gp
 _WORKER_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
 
-def _http_upload(backend: str, token: str, asset_id: str, filename: str, data: bytes) -> None:
-    url = f"{backend.rstrip('/')}/api/internal/assets/{asset_id}/outputs/{filename}"
+def _redact_url(url: str) -> str:
+    import re
+    import urllib.parse
+
+    parsed = urllib.parse.urlsplit(url)
+    netloc = parsed.netloc
+    if "@" in netloc:
+        creds, host = netloc.rsplit("@", 1)
+        user = creds.split(":", 1)[0]
+        netloc = f"{user}:***@{host}"
+    query = re.sub(r"((?:^|&)(?:token|key|secret|auth|password)=)[^&]*", r"\1<redacted>", parsed.query, flags=re.IGNORECASE)
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, query, parsed.fragment))
+
+
+def _http_request(
+    url: str,
+    *,
+    method: str = "GET",
+    data: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: int = 120,
+) -> tuple[int, bytes]:
+    req_headers = {
+        "User-Agent": _WORKER_USER_AGENT,
+        "ngrok-skip-browser-warning": "1",
+    }
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=data, method=method, headers=req_headers)
+    safe_url = _redact_url(url)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read()
+            if resp.status >= 300:
+                snippet = body.decode("utf-8", errors="replace")[:200]
+                raise RuntimeError(f"HTTP {resp.status} for {safe_url}: {snippet}")
+            return resp.status, body
+    except urllib.error.HTTPError as exc:
+        body_text = exc.read().decode("utf-8", errors="replace")[:200]
+        logger.error("HTTP %s for %s: %s", exc.code, safe_url, body_text)
+        raise RuntimeError(f"HTTP {exc.code} for {safe_url}: {body_text}") from exc
+    except urllib.error.URLError as exc:
+        logger.error("Request failed for %s: %s", safe_url, exc.reason)
+        raise RuntimeError(f"Request failed for {safe_url}: {exc.reason}") from exc
+
+
+def preflight_backend(backend: str, token: str) -> None:
+    import json
+    import urllib.error
+
+    base = backend.rstrip("/")
+    health_url = f"{base}/health"
+    safe_health = _redact_url(health_url)
     req = urllib.request.Request(
-        url,
-        data=data,
-        method="PUT",
+        health_url,
+        headers={"User-Agent": _WORKER_USER_AGENT, "ngrok-skip-browser-warning": "1"},
+    )
+    status = 0
+    body_text = ""
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            status = resp.status
+            body_text = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        body_text = exc.read().decode("utf-8", errors="replace")
+    except urllib.error.URLError as exc:
+        print(f"Preflight failed for {safe_health} (status=0): {str(exc.reason)[:200]}")
+        raise SystemExit(1)
+
+    if "server.allowedHosts" in body_text or "Blocked request" in body_text:
+        print("PUBLIC_BACKEND_URL points at the Vite frontend (port 8080). Run: ngrok http 8000")
+        raise SystemExit(1)
+
+    try:
+        payload = json.loads(body_text)
+    except Exception:
+        payload = None
+    if status != 200 or not isinstance(payload, dict) or payload.get("ok") is not True:
+        print(f"Preflight failed for {safe_health} (status={status}): {body_text[:200]}")
+        raise SystemExit(1)
+
+    auth_url = f"{base}/api/internal/assets/00000000-0000-0000-0000-000000000000/input"
+    safe_auth = _redact_url(auth_url)
+    auth_req = urllib.request.Request(
+        auth_url,
         headers={
             "X-Worker-Token": token,
-            "Content-Type": "application/octet-stream",
             "User-Agent": _WORKER_USER_AGENT,
-            "ngrok-skip-browser-warning": "true",
+            "ngrok-skip-browser-warning": "1",
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            if resp.status >= 300:
-                raise RuntimeError(f"upload {filename} failed: {resp.status}")
+        with urllib.request.urlopen(auth_req, timeout=15) as resp:
+            auth_status = resp.status
+            auth_body = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")[:300]
-        logger.error("HTTP %s uploading %s to %s: %s", exc.code, filename, url, body)
-        raise
+        auth_status = exc.code
+        auth_body = exc.read().decode("utf-8", errors="replace")
+    except urllib.error.URLError as exc:
+        print(f"Preflight auth failed for {safe_auth} (status=0): {str(exc.reason)[:200]}")
+        raise SystemExit(1)
+
+    if auth_status == 403:
+        print("WORKER_TOKEN mismatch between Colab and backend/.env")
+        raise SystemExit(1)
+    if auth_status == 401:
+        print(f"WORKER_TOKEN mismatch between Colab and backend/.env (status=401): {auth_body[:200]}")
+        raise SystemExit(1)
+    if auth_status not in (200, 404):
+        print(f"Preflight auth failed for {safe_auth} (status={auth_status}): {auth_body[:200]}")
+        raise SystemExit(1)
+    logger.info("Preflight OK for %s", _redact_url(base))
+
+
+def _http_upload(backend: str, token: str, asset_id: str, filename: str, data: bytes) -> None:
+    url = f"{backend.rstrip('/')}/api/internal/assets/{asset_id}/outputs/{filename}"
+    _http_request(
+        url,
+        data=data,
+        method="PUT",
+        headers={"X-Worker-Token": token, "Content-Type": "application/octet-stream"},
+        timeout=120,
+    )
 
 
 def _http_download(backend: str, token: str, asset_id: str) -> bytes:
     url = f"{backend.rstrip('/')}/api/internal/assets/{asset_id}/input"
-    req = urllib.request.Request(
-        url,
-        headers={
-            "X-Worker-Token": token,
-            "User-Agent": _WORKER_USER_AGENT,
-            "ngrok-skip-browser-warning": "true",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            return resp.read()
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")[:300]
-        logger.error("HTTP %s downloading from %s: %s", exc.code, url, body)
-        raise
+    _, data = _http_request(url, headers={"X-Worker-Token": token}, timeout=120)
+    return data
 
 
 def _beat_loop(db, job_id, worker_id, stop: threading.Event):
@@ -744,6 +834,8 @@ def _beat_loop(db, job_id, worker_id, stop: threading.Event):
 
 
 def poll_forever(db, worker_id: str, backend: str, token: str, pipeline: str = "gpu", once: bool = False):
+    if not once and backend.startswith(("http://", "https://")):
+        preflight_backend(backend, token)
     if pipeline == "gpu" and _model_backend() == "sf3d":
         load_sf3d_model()
     while True:
@@ -782,7 +874,7 @@ def poll_forever(db, worker_id: str, backend: str, token: str, pipeline: str = "
 
 def main():
     database_url = select_database_url()
-    backend = os.environ["BACKEND_URL"]
+    backend = os.environ.get("PUBLIC_BACKEND_URL") or os.environ["BACKEND_URL"]
     token = os.environ["WORKER_TOKEN"]
     worker_id = os.environ.get("WORKER_ID", "colab-t4")
     pool = create_pool(database_url)

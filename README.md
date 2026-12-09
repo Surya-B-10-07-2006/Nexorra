@@ -69,12 +69,16 @@ Copy `.env.example` to `.env` at the repo root (`.env` is gitignored and never c
    npm run dev:worker
    ```
 
-## Running with Colab (Supabase + Tunnel)
+## Run with Colab
 
-1. Set `DATABASE_URL` in `.env` (using the Supabase pooler URL).
-2. Start a tunnel for backend port `8000` (e.g. `cloudflared tunnel --url http://localhost:8000` or `ngrok http 8000`) and set `PUBLIC_BACKEND_URL` in `.env`.
-3. Open `worker/colab_worker.ipynb` in Google Colab (T4 GPU) and enter `DATABASE_URL`, `BACKEND_URL` (the tunnel URL), and `WORKER_TOKEN`.
-4. Run `npm run dev` locally and submit a job from the Studio.
+1. Start the FastAPI backend on port `8000` (e.g. `npm run dev` or `uvicorn app.main:app --port 8000`).
+2. Expose **port `8000`** (not `8080`, which is the Vite frontend):
+   ```sh
+   ngrok http 8000
+   ```
+3. Copy the HTTPS tunnel URL to `PUBLIC_BACKEND_URL` in `backend/.env` (or root `.env`) and in Colab Secrets (`BACKEND_URL` / `PUBLIC_BACKEND_URL`).
+4. Open `<PUBLIC_BACKEND_URL>/health` in a browser first and confirm it returns `{"ok": true}` (not Vite's `"Blocked request"` page).
+5. Open `worker/colab_worker.ipynb` in Google Colab (T4 GPU), ensure `DATABASE_URL`, `BACKEND_URL`, `WORKER_TOKEN`, and `HF_TOKEN` are set in Colab Secrets, and run the cells top-to-bottom.
 
 ## Known Limits
 

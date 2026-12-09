@@ -346,7 +346,17 @@ print("smoke test PASSED")
 """
 )
 
-# ── Cell 9 ── Start worker ────────────────────────────────────────────────────
+# ── Cell 9 ── Pre-download rembg model ─────────────────────────────────────────
+code(
+    """\
+import rembg
+
+rembg.new_session("u2net")
+print("rembg u2net model ready")
+"""
+)
+
+# ── Cell 10 ── Backend preflight check ──────────────────────────────────────────
 code(
     """\
 import importlib, os, subprocess, sys
@@ -356,6 +366,25 @@ if not os.path.isfile("/content/nexorra/worker/nexorra_worker.py"):
     subprocess.check_call(["git", "clone", "--depth", "1", REPO_URL, "/content/nexorra"])
 else:
     subprocess.run(["git", "-C", "/content/nexorra", "pull", "--ff-only"], check=False)
+
+for p in ["/content/nexorra/backend", "/content/nexorra/worker", "/content/stable-fast-3d"]:
+    sys.path_importer_cache.pop(p, None)
+    if p not in sys.path:
+        sys.path.insert(0, p)
+importlib.invalidate_caches()
+
+from nexorra_worker import preflight_backend
+
+backend_url = os.environ.get("PUBLIC_BACKEND_URL") or os.environ["BACKEND_URL"]
+preflight_backend(backend_url, os.environ["WORKER_TOKEN"])
+print("Backend preflight PASSED")
+"""
+)
+
+# ── Cell 11 ── Start worker ───────────────────────────────────────────────────
+code(
+    """\
+import importlib, os, sys
 
 for p in ["/content/nexorra/backend", "/content/nexorra/worker", "/content/stable-fast-3d"]:
     sys.path_importer_cache.pop(p, None)
@@ -374,7 +403,7 @@ try:
     poll_forever(
         pool,
         worker_id=os.environ["WORKER_ID"],
-        backend=os.environ["BACKEND_URL"],
+        backend=os.environ.get("PUBLIC_BACKEND_URL") or os.environ["BACKEND_URL"],
         token=os.environ["WORKER_TOKEN"],
         pipeline="gpu",
     )

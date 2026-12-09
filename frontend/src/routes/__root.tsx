@@ -3,6 +3,7 @@ import { AuthProvider } from "@/lib/auth/provider";
 import { NotFound } from "@/components/not-found";
 import { PreviewHostBridge } from "@/components/preview-host-bridge";
 import { THEME_INIT_SCRIPT, ThemeProvider } from "@/lib/theme";
+import { buildContentSecurityPolicy } from "@/lib/csp";
 import appCss from "../styles.css?url";
 
 export const Route = createRootRoute({
@@ -16,8 +17,7 @@ export const Route = createRootRoute({
       { name: "theme-color", content: "#09090b" },
       {
         httpEquiv: "Content-Security-Policy",
-        content:
-          "default-src 'self'; script-src 'self' 'unsafe-inline' https://grok.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self' https://grok.com https://*.supabase.co wss://*.supabase.co http://localhost:8000 http://127.0.0.1:8000;",
+        content: buildContentSecurityPolicy(import.meta.env.VITE_API_URL),
       },
     ],
     links: [
