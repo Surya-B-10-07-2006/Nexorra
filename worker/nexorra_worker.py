@@ -499,6 +499,55 @@ def vertex_count_from_glb(glb: bytes, obj: bytes | None = None) -> int:
     return 0
 
 
+def _minimal_mock_glb() -> bytes:
+    """Build a minimal valid glTF 2.0 binary (GLB) containing one triangle."""
+    import json
+
+    positions = struct.pack("<9f", 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)  # 36 bytes
+    indices = struct.pack("<3H", 0, 1, 2)  # 6 bytes
+    bin_data = positions + indices
+    bin_pad = (-len(bin_data)) % 4
+    bin_chunk_data = bin_data + (b"\x00" * bin_pad)
+
+    gltf = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+        "buffers": [{"byteLength": len(bin_data)}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": len(positions), "target": 34962},
+            {"buffer": 0, "byteOffset": len(positions), "byteLength": len(indices), "target": 34963},
+        ],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": 3,
+                "type": "VEC3",
+                "min": [0.0, 0.0, 0.0],
+                "max": [1.0, 1.0, 0.0],
+            },
+            {
+                "bufferView": 1,
+                "componentType": 5123,
+                "count": 3,
+                "type": "SCALAR",
+            },
+        ],
+    }
+    json_raw = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    json_pad = (-len(json_raw)) % 4
+    json_chunk_data = json_raw + (b" " * json_pad)
+
+    total_len = 12 + 8 + len(json_chunk_data) + 8 + len(bin_chunk_data)
+    header = struct.pack("<4sII", b"glTF", 2, total_len)
+    json_header = struct.pack("<II", len(json_chunk_data), 0x4E4F534A)
+    bin_header = struct.pack("<II", len(bin_chunk_data), 0x004E4942)
+    return header + json_header + json_chunk_data + bin_header + bin_chunk_data
+
+
 def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gpu") -> None:
     import time
 
@@ -589,14 +638,7 @@ def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gp
             if pipeline == "gpu":
                 glb, obj, stl = stage_generating(mask, work)
             else:
-                import trimesh as _trimesh
-                _mesh = _trimesh.Trimesh(
-                    vertices=[[0, 0, 0], [1, 0, 0], [0, 1, 0]],
-                    faces=[[0, 1, 2]],
-                )
-                _buf = io.BytesIO()
-                _mesh.export(_buf, file_type="glb")
-                glb = _buf.getvalue()
+                glb = _minimal_mock_glb()
                 obj = b"o nexorra\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
                 stl = b"solid nexorra\nfacet normal 0 0 1\n outer loop\n  vertex 0 0 0\n  vertex 1 0 0\n  vertex 0 1 0\n endloop\nendfacet\nendsolid nexorra\n"
             _save_checkpoint(ckpt, "model.glb", glb)

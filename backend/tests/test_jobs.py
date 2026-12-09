@@ -143,11 +143,20 @@ def test_generate_returns_job_id_and_serves_glb(tmp_path, db):
     assert finished["stage"] == "uploading"
     body = client.get(f"/assets/{ASSET_ID}/model", headers=headers)
     assert body.status_code == 200
-    assert body.content[:4] == b"glTF"
-    import io as _io
-    import trimesh as _trimesh
-    parsed = _trimesh.load(_io.BytesIO(body.content), file_type="glb")
-    assert parsed is not None
+    glb_bytes = body.content
+    assert glb_bytes[:4] == b"glTF"
+    import json as _json
+    import struct as _struct
+
+    magic, version, total_length = _struct.unpack_from("<4sII", glb_bytes, 0)
+    assert magic == b"glTF"
+    assert version == 2
+    assert total_length == len(glb_bytes)
+    json_len, json_type = _struct.unpack_from("<II", glb_bytes, 12)
+    assert json_type == 0x4E4F534A
+    gltf = _json.loads(glb_bytes[20 : 20 + json_len].decode("utf-8"))
+    assert len(gltf["meshes"]) == 1
+    assert len(gltf["meshes"][0]["primitives"]) == 1
     conf = client.get(f"/assets/{ASSET_ID}/confidence", headers=headers)
     assert conf.status_code == 200
     assert len(conf.content) == 12
