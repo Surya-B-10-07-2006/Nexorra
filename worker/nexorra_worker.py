@@ -686,6 +686,9 @@ def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gp
         traceback.print_exc()
 
 
+_WORKER_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+
 def _http_upload(backend: str, token: str, asset_id: str, filename: str, data: bytes) -> None:
     url = f"{backend.rstrip('/')}/api/internal/assets/{asset_id}/outputs/{filename}"
     req = urllib.request.Request(
@@ -695,13 +698,18 @@ def _http_upload(backend: str, token: str, asset_id: str, filename: str, data: b
         headers={
             "X-Worker-Token": token,
             "Content-Type": "application/octet-stream",
-            "User-Agent": "Nexorra-Worker/1.0",
+            "User-Agent": _WORKER_USER_AGENT,
             "ngrok-skip-browser-warning": "true",
         },
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        if resp.status >= 300:
-            raise RuntimeError(f"upload {filename} failed: {resp.status}")
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            if resp.status >= 300:
+                raise RuntimeError(f"upload {filename} failed: {resp.status}")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")[:300]
+        logger.error("HTTP %s uploading %s to %s: %s", exc.code, filename, url, body)
+        raise
 
 
 def _http_download(backend: str, token: str, asset_id: str) -> bytes:
@@ -710,12 +718,17 @@ def _http_download(backend: str, token: str, asset_id: str) -> bytes:
         url,
         headers={
             "X-Worker-Token": token,
-            "User-Agent": "Nexorra-Worker/1.0",
+            "User-Agent": _WORKER_USER_AGENT,
             "ngrok-skip-browser-warning": "true",
         },
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        return resp.read()
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")[:300]
+        logger.error("HTTP %s downloading from %s: %s", exc.code, url, body)
+        raise
 
 
 def _beat_loop(db, job_id, worker_id, stop: threading.Event):
@@ -760,6 +773,7 @@ def poll_forever(db, worker_id: str, backend: str, token: str, pipeline: str = "
             else:
                 message = f"{type(exc).__name__}: {exc}"
             fail_job(db, job_id, message)
+            traceback.print_exc()
         finally:
             stop.set()
         if once:
