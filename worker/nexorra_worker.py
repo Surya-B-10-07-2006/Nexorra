@@ -688,7 +688,17 @@ def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gp
 
 def _http_upload(backend: str, token: str, asset_id: str, filename: str, data: bytes) -> None:
     url = f"{backend.rstrip('/')}/api/internal/assets/{asset_id}/outputs/{filename}"
-    req = urllib.request.Request(url, data=data, method="PUT", headers={"X-Worker-Token": token, "Content-Type": "application/octet-stream"})
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="PUT",
+        headers={
+            "X-Worker-Token": token,
+            "Content-Type": "application/octet-stream",
+            "User-Agent": "Nexorra-Worker/1.0",
+            "ngrok-skip-browser-warning": "true",
+        },
+    )
     with urllib.request.urlopen(req, timeout=120) as resp:
         if resp.status >= 300:
             raise RuntimeError(f"upload {filename} failed: {resp.status}")
@@ -696,7 +706,14 @@ def _http_upload(backend: str, token: str, asset_id: str, filename: str, data: b
 
 def _http_download(backend: str, token: str, asset_id: str) -> bytes:
     url = f"{backend.rstrip('/')}/api/internal/assets/{asset_id}/input"
-    req = urllib.request.Request(url, headers={"X-Worker-Token": token})
+    req = urllib.request.Request(
+        url,
+        headers={
+            "X-Worker-Token": token,
+            "User-Agent": "Nexorra-Worker/1.0",
+            "ngrok-skip-browser-warning": "true",
+        },
+    )
     with urllib.request.urlopen(req, timeout=120) as resp:
         return resp.read()
 
