@@ -85,3 +85,34 @@ export async function pollJobUntilDone(opts: {
     await sleep(pollIntervalMs(now() - startedAt));
   }
 }
+
+export const STUDIO_STAGES = [
+  "Image Analysis",
+  "Segmentation",
+  "Preprocessing",
+  "3D Reconstruction",
+  "Mesh Refinement",
+  "Texture Generation",
+  "Validation",
+  "GLB Export",
+] as const;
+
+export function mapJobToStudioStageIndex(stage: string, percent: number): number {
+  const s = stage.toLowerCase();
+  if (s === "queued" || (s === "removing_background" && percent < 5)) return 0;
+  if (s === "removing_background") return percent < 12 ? 1 : 2;
+  if (s === "recognizing") return 2;
+  if (s === "generating") {
+    if (percent < 52) return 3;
+    if (percent < 66) return 4;
+    return 5;
+  }
+  if (s === "confidence") return 6;
+  if (s === "uploading") return 7;
+  return 0;
+}
+
+export function estimateRemainingMs(elapsedMs: number, percent: number): number | null {
+  if (elapsedMs < 2000 || percent <= 5 || percent >= 100) return null;
+  return Math.round((elapsedMs * (100 - percent)) / percent);
+}

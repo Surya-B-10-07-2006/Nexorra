@@ -169,6 +169,34 @@ def warn_preprocessing(
     return warnings
 
 
+_REMBG_SESSION = None
+_CLIP_CACHE = None
+
+
+def _get_rembg_session():
+    global _REMBG_SESSION
+    if _REMBG_SESSION is not None:
+        return _REMBG_SESSION
+    import rembg
+
+    new_session = getattr(rembg, "new_session", None)
+    if callable(new_session):
+        _REMBG_SESSION = new_session("u2net")
+    return _REMBG_SESSION
+
+
+def _get_clip():
+    global _CLIP_CACHE
+    if _CLIP_CACHE is not None:
+        return _CLIP_CACHE
+    import open_clip
+
+    model, _, preprocess = open_clip.create_model_and_transforms("ViT-B-32", pretrained="openai")
+    tokenizer = open_clip.get_tokenizer("ViT-B-32")
+    _CLIP_CACHE = (model, preprocess, tokenizer)
+    return _CLIP_CACHE
+
+
 def preprocess_image(
     image: bytes,
     remove_bg: bool = True,
@@ -176,11 +204,21 @@ def preprocess_image(
     debug_dir: Path | None = None,
     bg_color: tuple[int, int, int] = BG_COLOR,
 ) -> tuple[bytes, dict]:
-    """Convert to RGB, optionally remove background, crop with margin, pad square, and LANCZOS-resize."""
-    from PIL import Image, ImageFilter
+    """EXIF-orient, optionally segment foreground (preserving existing alpha), despeckle, pad square, and resize."""
+    from PIL import Image, ImageFilter, ImageOps
 
     with Image.open(io.BytesIO(image)) as raw:
+        raw = ImageOps.exif_transpose(raw)
         orig_w, orig_h = raw.size
+        has_meaningful_alpha = False
+        if raw.mode in ("RGBA", "LA") or "transparency" in raw.info:
+            rgba_candidate = raw.convert("RGBA")
+            alpha_cand = rgba_candidate.getchannel("A")
+            lo, hi = alpha_cand.getextrema()
+            if lo < 245 and hi > 16:
+                fg_frac = sum(alpha_cand.histogram()[129:]) / max(1, alpha_cand.width * alpha_cand.height)
+                if 0.05 <= fg_frac <= 0.95:
+                    has_meaningful_alpha = True
         rgb = raw.convert("RGB")
 
     fg_ratio: float | None = None
@@ -188,49 +226,54 @@ def preprocess_image(
     resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
 
     if remove_bg:
-        from rembg import remove
+        if has_meaningful_alpha:
+            rgba = rgba_candidate
+        else:
+            from rembg import remove
 
-        buf = io.BytesIO()
-        rgb.save(buf, format="PNG")
-        cut_bytes = remove(buf.getvalue())
-        with Image.open(io.BytesIO(cut_bytes)) as cut:
-            rgba = cut.convert("RGBA")
-            # Despeckle isolated alpha artifacts (e.g. compression noise or stray dots)
-            alpha = rgba.getchannel("A").filter(ImageFilter.MedianFilter(size=3))
-            alpha = alpha.point(lambda p: 0 if p <= 16 else p)
-            try:
-                import numpy as np
-                from scipy.ndimage import label as _cc_label
+            buf = io.BytesIO()
+            rgb.save(buf, format="PNG")
+            session = _get_rembg_session()
+            cut_bytes = remove(buf.getvalue(), session=session) if session is not None else remove(buf.getvalue())
+            with Image.open(io.BytesIO(cut_bytes)) as cut:
+                rgba = cut.convert("RGBA")
 
-                alpha_np = np.asarray(alpha, dtype=np.uint8)
-                labeled, num_features = _cc_label(alpha_np > 16)
-                if num_features > 1:
-                    counts = np.bincount(labeled.ravel())
-                    counts[0] = 0
-                    max_area = int(counts.max())
-                    if max_area > 0:
-                        keep = np.isin(labeled, np.where(counts >= max(1, int(max_area * 0.02)))[0])
-                        alpha_np = np.where(keep, alpha_np, 0)
-                        alpha = Image.fromarray(alpha_np, mode="L")
-            except ImportError:
-                pass
-            rgba.putalpha(alpha)
-            if debug_dir is not None:
-                debug_dir.mkdir(parents=True, exist_ok=True)
-                alpha.save(debug_dir / "rembg_alpha_mask.png", format="PNG")
-            total_pixels = max(1, alpha.width * alpha.height)
-            fg_pixels = sum(alpha.histogram()[129:])
-            fg_ratio = round(fg_pixels / total_pixels, 4)
-            bg_edge_density = round(_background_edge_density(rgb, alpha), 2)
-            bbox = alpha.getbbox()
-            if bbox:
-                x0, y0, x1, y1 = bbox
-                margin = max(4, int(max(x1 - x0, y1 - y0) * 0.08))
-                x0 = max(0, x0 - margin)
-                y0 = max(0, y0 - margin)
-                x1 = min(rgba.width, x1 + margin)
-                y1 = min(rgba.height, y1 + margin)
-                rgba = rgba.crop((x0, y0, x1, y1))
+        # Despeckle isolated alpha artifacts (e.g. compression noise or stray dots)
+        alpha = rgba.getchannel("A").filter(ImageFilter.MedianFilter(size=3))
+        alpha = alpha.point(lambda p: 0 if p <= 16 else p)
+        try:
+            import numpy as np
+            from scipy.ndimage import label as _cc_label
+
+            alpha_np = np.asarray(alpha, dtype=np.uint8)
+            labeled, num_features = _cc_label(alpha_np > 16)
+            if num_features > 1:
+                counts = np.bincount(labeled.ravel())
+                counts[0] = 0
+                max_area = int(counts.max())
+                if max_area > 0:
+                    keep = np.isin(labeled, np.where(counts >= max(1, int(max_area * 0.02)))[0])
+                    alpha_np = np.where(keep, alpha_np, 0)
+                    alpha = Image.fromarray(alpha_np, mode="L")
+        except ImportError:
+            pass
+        rgba.putalpha(alpha)
+        if debug_dir is not None:
+            debug_dir.mkdir(parents=True, exist_ok=True)
+            alpha.save(debug_dir / "rembg_alpha_mask.png", format="PNG")
+        total_pixels = max(1, alpha.width * alpha.height)
+        fg_pixels = sum(alpha.histogram()[129:])
+        fg_ratio = round(fg_pixels / total_pixels, 4)
+        bg_edge_density = round(_background_edge_density(rgb, alpha), 2)
+        bbox = alpha.getbbox()
+        if bbox:
+            x0, y0, x1, y1 = bbox
+            margin = max(4, int(max(x1 - x0, y1 - y0) * 0.08))
+            x0 = max(0, x0 - margin)
+            y0 = max(0, y0 - margin)
+            x1 = min(rgba.width, x1 + margin)
+            y1 = min(rgba.height, y1 + margin)
+            rgba = rgba.crop((x0, y0, x1, y1))
 
         side = max(rgba.width, rgba.height)
         square = Image.new("RGBA", (side, side), (0, 0, 0, 0))
@@ -265,13 +308,25 @@ def stage_removing_background(image: bytes, work: Path) -> bytes:
 
 
 def stage_recognizing(image: bytes) -> tuple[str, float]:
-    import open_clip
     import torch
     from PIL import Image
 
-    model, _, preprocess = open_clip.create_model_and_transforms("ViT-B-32", pretrained="openai")
-    tokenizer = open_clip.get_tokenizer("ViT-B-32")
-    labels = ["chair", "mug", "shoe", "bottle", "figurine", "object"]
+    model, preprocess, tokenizer = _get_clip()
+    labels = [
+        "person",
+        "character",
+        "animal",
+        "vehicle",
+        "chair",
+        "furniture",
+        "electronics",
+        "mug",
+        "shoe",
+        "bottle",
+        "building",
+        "sculpture",
+        "object",
+    ]
     image_t = preprocess(Image.open(io.BytesIO(image)).convert("RGB")).unsqueeze(0)
     tokens = tokenizer(labels)
     with torch.no_grad():

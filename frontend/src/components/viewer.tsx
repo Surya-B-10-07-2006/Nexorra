@@ -1,12 +1,23 @@
 import { Canvas, useThree } from "@react-three/fiber";
 import { OrbitControls } from "@react-three/drei";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import type { OrbitControls as OrbitControlsImpl } from "three-stdlib";
 import type { Material } from "@/lib/studio";
 import { formatGlbLoadError } from "@/lib/gpu-flow";
 import { useTheme } from "@/lib/theme";
+
+export type RenderMode = "textured" | "solid" | "wireframe";
+
+export interface ViewerMeshStats {
+  vertexCount: number;
+  triangleCount: number;
+  hasTexture: boolean;
+  hasVertexColors: boolean;
+  boundingSize: [number, number, number];
+}
 
 interface StoredMatMeta {
   origMap: THREE.Texture | null;
@@ -41,12 +52,10 @@ function buildConfidenceColorAttr(vertexCount: number, confidenceData: Float32Ar
   for (let i = 0; i < vertexCount; i++) {
     const c = confidenceData[Math.min(i, confidenceData.length - 1)] ?? 0;
     if (c >= 0.5) {
-      // Observed surface (teal)
       colors[i * 3] = 0.15;
       colors[i * 3 + 1] = 0.78;
       colors[i * 3 + 2] = 0.72;
     } else {
-      // AI-inferred unseen surface (pale amber)
       colors[i * 3] = 0.92;
       colors[i * 3 + 1] = 0.84;
       colors[i * 3 + 2] = 0.68;
@@ -60,13 +69,19 @@ function GlbScene({
   material,
   confidenceOverlay,
   confidenceData,
+  renderMode,
+  rotation,
   onError,
+  onStats,
 }: {
   glbData: ArrayBuffer;
   material: Material;
   confidenceOverlay: boolean;
   confidenceData?: Float32Array | null;
+  renderMode: RenderMode;
+  rotation: [number, number, number];
   onError: (message: string) => void;
+  onStats?: (stats: ViewerMeshStats) => void;
 }) {
   const [scene, setScene] = useState<THREE.Group | null>(null);
 
@@ -79,9 +94,25 @@ function GlbScene({
       (gltf) => {
         if (cancelled) return;
         const root = gltf.scene;
+        let vertexCount = 0;
+        let triangleCount = 0;
+        let anyTexture = false;
+        let anyVertexColors = false;
+
         root.traverse((obj) => {
           if (!(obj instanceof THREE.Mesh)) return;
+          const posAttr = obj.geometry?.attributes?.position;
+          const vCount = posAttr ? posAttr.count : 0;
+          vertexCount += vCount;
+          if (obj.geometry?.index) {
+            triangleCount += Math.floor(obj.geometry.index.count / 3);
+          } else {
+            triangleCount += Math.floor(vCount / 3);
+          }
+
           const hasVertexColors = Boolean(obj.geometry?.attributes?.color);
+          if (hasVertexColors) anyVertexColors = true;
+
           const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
           const normalized = mats.map((m) => {
             if (
@@ -89,9 +120,7 @@ function GlbScene({
               m instanceof THREE.MeshPhysicalMaterial ||
               m instanceof THREE.MeshBasicMaterial
             ) {
-              if (hasVertexColors) {
-                m.vertexColors = true;
-              }
+              if (hasVertexColors) m.vertexColors = true;
               return m;
             }
             return new THREE.MeshStandardMaterial({
@@ -108,6 +137,7 @@ function GlbScene({
             if (std.map) {
               std.map.colorSpace = THREE.SRGBColorSpace;
               std.map.needsUpdate = true;
+              anyTexture = true;
             }
             return {
               origMap: std.map ?? null,
@@ -132,6 +162,18 @@ function GlbScene({
         const scale = 1.6 / maxDim;
         root.position.sub(center);
         root.scale.multiplyScalar(scale);
+
+        onStats?.({
+          vertexCount,
+          triangleCount,
+          hasTexture: anyTexture,
+          hasVertexColors: anyVertexColors,
+          boundingSize: [
+            Number(size.x.toFixed(3)),
+            Number(size.y.toFixed(3)),
+            Number(size.z.toFixed(3)),
+          ],
+        });
         setScene(root);
       },
       (err) => {
@@ -143,7 +185,7 @@ function GlbScene({
     return () => {
       cancelled = true;
     };
-  }, [glbData, onError]);
+  }, [glbData, onError, onStats]);
 
   useEffect(() => {
     if (!scene) return;
@@ -151,6 +193,8 @@ function GlbScene({
     const isDefaultRoughness = Math.abs(material.roughness - 0.55) < 1e-4;
     const isDefaultMetalness = Math.abs(material.metalness - 0.08) < 1e-4;
     const showConfidence = Boolean(confidenceOverlay && confidenceData && confidenceData.length > 0);
+    const isWireframe = renderMode === "wireframe";
+    const isSolid = renderMode === "solid";
 
     scene.traverse((obj) => {
       if (!(obj instanceof THREE.Mesh)) return;
@@ -172,14 +216,21 @@ function GlbScene({
       mats.forEach((m, idx) => {
         const meta = stored.mats[idx] ?? stored.mats[0];
         if (!meta) return;
+        if ("wireframe" in m) {
+          (m as THREE.MeshStandardMaterial).wireframe = isWireframe;
+        }
         if (m instanceof THREE.MeshStandardMaterial || m instanceof THREE.MeshPhysicalMaterial) {
-          m.roughness = (meta.origMap && isDefaultRoughness) ? meta.origRoughness : material.roughness;
-          m.metalness = (meta.origMap && isDefaultMetalness) ? meta.origMetalness : material.metalness;
+          m.roughness = meta.origMap && isDefaultRoughness ? meta.origRoughness : material.roughness;
+          m.metalness = meta.origMap && isDefaultMetalness ? meta.origMetalness : material.metalness;
         }
         if (showConfidence) {
           if ("map" in m) (m as THREE.MeshStandardMaterial).map = null;
           m.vertexColors = true;
           m.color.set("#ffffff");
+        } else if (isSolid) {
+          if ("map" in m) (m as THREE.MeshStandardMaterial).map = null;
+          m.vertexColors = false;
+          m.color.set(isDefaultTint ? "#cbd5e1" : material.tint);
         } else {
           if ("map" in m) (m as THREE.MeshStandardMaterial).map = meta.origMap;
           m.vertexColors = meta.origVertexColors;
@@ -192,9 +243,34 @@ function GlbScene({
         m.needsUpdate = true;
       });
     });
-  }, [scene, material, confidenceOverlay, confidenceData]);
+  }, [scene, material, confidenceOverlay, confidenceData, renderMode]);
 
-  return scene ? <primitive object={scene} /> : null;
+  if (!scene) return null;
+  const radX = THREE.MathUtils.degToRad(rotation[0]);
+  const radY = THREE.MathUtils.degToRad(rotation[1]);
+  const radZ = THREE.MathUtils.degToRad(rotation[2]);
+  return (
+    <group rotation={[radX, radY, radZ]}>
+      <primitive object={scene} />
+    </group>
+  );
+}
+
+function ControlsWithReset({ resetSignal }: { resetSignal: number }) {
+  const controlsRef = useRef<OrbitControlsImpl | null>(null);
+  const { camera } = useThree();
+
+  useEffect(() => {
+    if (resetSignal === 0) return;
+    camera.position.set(2.2, 1.2, 2.4);
+    camera.lookAt(0, 0, 0);
+    if (controlsRef.current) {
+      controlsRef.current.target.set(0, 0, 0);
+      controlsRef.current.update();
+    }
+  }, [resetSignal, camera]);
+
+  return <OrbitControls ref={controlsRef} enablePan makeDefault />;
 }
 
 export function ModelViewer({
@@ -202,11 +278,19 @@ export function ModelViewer({
   material,
   confidenceOverlay,
   confidenceData,
+  renderMode = "textured",
+  rotation = [0, 0, 0],
+  resetSignal = 0,
+  onMeshStats,
 }: {
   glbData?: ArrayBuffer | null;
   material: Material;
   confidenceOverlay: boolean;
   confidenceData?: Float32Array | null;
+  renderMode?: RenderMode;
+  rotation?: [number, number, number];
+  resetSignal?: number;
+  onMeshStats?: (stats: ViewerMeshStats) => void;
 }) {
   const { resolvedTheme } = useTheme();
   const viewerBg = resolvedTheme === "dark" ? "#0e0e12" : "#eef2f6";
@@ -234,10 +318,13 @@ export function ModelViewer({
             material={material}
             confidenceOverlay={confidenceOverlay}
             confidenceData={confidenceData}
+            renderMode={renderMode}
+            rotation={rotation}
             onError={setLoadError}
+            onStats={onMeshStats}
           />
         ) : null}
-        <OrbitControls enablePan makeDefault />
+        <ControlsWithReset resetSignal={resetSignal} />
       </Canvas>
       {loadError ? (
         <div

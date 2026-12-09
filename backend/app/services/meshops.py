@@ -1,7 +1,46 @@
 """Export checks. OBJ/STL text is enough; binary GLB falls back to stored triangle counts."""
 
+import json
+import struct
+
 UNITY_TRIANGLE_BUDGET = 100_000
 UNREAL_TRIANGLE_BUDGET = 250_000
+
+
+def parse_glb_summary(glb_bytes: bytes) -> dict:
+    """Inspect a GLB header and JSON chunk for vertex/triangle counts and texture presence."""
+    if len(glb_bytes) < 20 or glb_bytes[:4] != b"glTF":
+        raise ValueError("Invalid GLB bytes")
+    _magic, version, total_len = struct.unpack_from("<4sII", glb_bytes, 0)
+    json_len, json_type = struct.unpack_from("<II", glb_bytes, 12)
+    if json_type != 0x4E4F534A:
+        raise ValueError("Missing GLB JSON chunk")
+    gltf = json.loads(glb_bytes[20 : 20 + json_len].decode("utf-8"))
+    accessors = gltf.get("accessors") or []
+    vertices = 0
+    triangles = 0
+    has_vertex_colors = False
+    for mesh in gltf.get("meshes") or []:
+        for prim in mesh.get("primitives") or []:
+            attrs = prim.get("attributes") or {}
+            if "COLOR_0" in attrs:
+                has_vertex_colors = True
+            p_idx = attrs.get("POSITION")
+            if isinstance(p_idx, int) and 0 <= p_idx < len(accessors):
+                vertices += int(accessors[p_idx].get("count", 0))
+            i_idx = prim.get("indices")
+            if isinstance(i_idx, int) and 0 <= i_idx < len(accessors):
+                triangles += int(accessors[i_idx].get("count", 0)) // 3
+            elif isinstance(p_idx, int) and 0 <= p_idx < len(accessors):
+                triangles += int(accessors[p_idx].get("count", 0)) // 3
+    return {
+        "version": version,
+        "byte_length": total_len,
+        "vertices": vertices,
+        "triangles": triangles,
+        "has_textures": bool(gltf.get("textures")),
+        "has_vertex_colors": has_vertex_colors,
+    }
 
 
 def parse_obj(text: str) -> tuple[int, int, bool]:

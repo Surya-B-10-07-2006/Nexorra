@@ -5,12 +5,29 @@ from __future__ import annotations
 import io
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any
 
 from .base import GeneratedMesh, ImageTo3DProvider
 
 logger = logging.getLogger("nexorra.worker.triposr")
+
+QUALITY_PRESETS: dict[str, dict[str, int]] = {
+    "fast": {"mc_resolution": 192, "chunk_size": 16384, "smooth_iterations": 2},
+    "balanced": {"mc_resolution": 256, "chunk_size": 8192, "smooth_iterations": 3},
+    "high": {"mc_resolution": 320, "chunk_size": 4096, "smooth_iterations": 4},
+}
+
+
+def resolve_quality_preset(preset: str | None = None) -> dict[str, int]:
+    key = (preset or os.environ.get("QUALITY_PRESET", "balanced")).strip().lower()
+    cfg = dict(QUALITY_PRESETS.get(key, QUALITY_PRESETS["balanced"]))
+    if "MC_RESOLUTION" in os.environ:
+        cfg["mc_resolution"] = int(os.environ["MC_RESOLUTION"])
+    if "TRIPOSR_CHUNK_SIZE" in os.environ:
+        cfg["chunk_size"] = int(os.environ["TRIPOSR_CHUNK_SIZE"])
+    return cfg
 
 
 def remap_dino_state_dict(ckpt: dict, target_keys: set[str]) -> dict:
@@ -69,7 +86,8 @@ class TripoSRProvider(ImageTo3DProvider):
         finally:
             TSR.load_state_dict = orig_load_state_dict
 
-        chunk_size = int(os.environ.get("TRIPOSR_CHUNK_SIZE", "8192"))
+        preset = resolve_quality_preset()
+        chunk_size = preset["chunk_size"]
         model.renderer.set_chunk_size(chunk_size)
         device = "cuda" if torch.cuda.is_available() else "cpu"
         model.to(device)
@@ -103,32 +121,51 @@ class TripoSRProvider(ImageTo3DProvider):
         work.mkdir(parents=True, exist_ok=True)
         model, device = self.load()
         rgb_img = self.preprocess(image, bg_color=bg_color)
-        mc_resolution = int(os.environ.get("MC_RESOLUTION", "256"))
+        preset = resolve_quality_preset()
+        mc_resolution = preset["mc_resolution"]
+        model.renderer.set_chunk_size(preset["chunk_size"])
 
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+        t_inf = time.perf_counter()
         with torch.no_grad():
             scene = model([rgb_img], device=device)
             meshes = model.extract_mesh(scene, True, resolution=mc_resolution)
+        inference_ms = round((time.perf_counter() - t_inf) * 1000.0, 1)
 
         mesh = meshes[0]
-        if os.environ.get("TRIPOSR_SMOOTH", "1") == "1" and hasattr(mesh, "vertices") and len(mesh.vertices) > 0:
+        t_ref = time.perf_counter()
+        smooth_iters = preset["smooth_iterations"]
+        if os.environ.get("TRIPOSR_SMOOTH", "1") == "1" and smooth_iters > 0 and hasattr(mesh, "vertices") and len(mesh.vertices) > 0:
             try:
                 import trimesh.smoothing as _tsmooth
 
-                _tsmooth.filter_taubin(mesh, lamb=0.5, nu=-0.53, iterations=3)
+                _tsmooth.filter_taubin(mesh, lamb=0.5, nu=-0.53, iterations=smooth_iters)
+                if hasattr(mesh, "fix_normals"):
+                    mesh.fix_normals()
             except Exception as smooth_exc:
-                logger.warning("Taubin smoothing skipped: %s", smooth_exc)
+                logger.warning("Mesh refinement skipped: %s", smooth_exc)
+        refine_ms = round((time.perf_counter() - t_ref) * 1000.0, 1)
 
         v_count = len(mesh.vertices) if hasattr(mesh, "vertices") else 0
         bounds = mesh.bounds.tolist() if hasattr(mesh, "bounds") and mesh.bounds is not None else None
-        logger.info("TripoSR mesh generated: vertices=%d bounds=%s", v_count, bounds)
 
+        t_exp = time.perf_counter()
         glb_path, obj_path, stl_path = work / "model.glb", work / "model.obj", work / "model.stl"
         glb_bytes = self.export_glb(mesh, glb_path)
         mesh.export(str(obj_path))
         mesh.export(str(stl_path))
+        export_ms = round((time.perf_counter() - t_exp) * 1000.0, 1)
+
+        logger.info(
+            "TripoSR mesh generated: vertices=%d bounds=%s (inference=%.1fms refine=%.1fms export=%.1fms)",
+            v_count,
+            bounds,
+            inference_ms,
+            refine_ms,
+            export_ms,
+        )
         return GeneratedMesh(
             glb_bytes=glb_bytes,
             obj_bytes=obj_path.read_bytes(),

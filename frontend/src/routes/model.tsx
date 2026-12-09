@@ -13,7 +13,12 @@ import {
   type Material,
 } from "@/lib/studio";
 
+import type { RenderMode, ViewerMeshStats } from "@/components/viewer";
+
 const ModelViewer = lazy(() => import("@/components/viewer").then((m) => ({ default: m.ModelViewer })));
+const ProcessingStudio = lazy(() =>
+  import("@/components/processing-studio").then((m) => ({ default: m.ProcessingStudio })),
+);
 
 export const Route = createFileRoute("/model")({
   validateSearch: (s: Record<string, unknown>) => ({
@@ -36,6 +41,14 @@ function ModelPage() {
   const [confidenceData, setConfidenceData] = useState<Float32Array | null>(null);
   const [jobStatus, setJobStatus] = useState<string>("");
   const [jobError, setJobError] = useState<string>("");
+  const [liveStage, setLiveStage] = useState<string>("queued");
+  const [livePercent, setLivePercent] = useState<number>(0);
+  const [liveState, setLiveState] = useState<string>("queued");
+  const [elapsedMs, setElapsedMs] = useState<number>(0);
+  const [renderMode, setRenderMode] = useState<RenderMode>("textured");
+  const [rotation, setRotation] = useState<[number, number, number]>([0, 0, 0]);
+  const [resetSignal, setResetSignal] = useState<number>(0);
+  const [meshStats, setMeshStats] = useState<ViewerMeshStats | null>(null);
   const mat = material ?? version?.material ?? { tint: "#d6d3d1", roughness: 0.55, metalness: 0.08 };
   const format: ExportFormat = user?.exportFormat ?? "glb";
   const checks = exportCheck(format, user?.units ?? "cm");
@@ -75,6 +88,7 @@ function ModelPage() {
       }
     }
 
+    const startedAt = Date.now();
     async function pollAndLoad() {
       setJobError("");
       if (!activeJobId) {
@@ -87,7 +101,16 @@ function ModelPage() {
       }
 
       await pollJobUntilDone({
-        fetchJob: () => apiFetch(`/jobs/${activeJobId}`) as Promise<JobPollView>,
+        fetchJob: async () => {
+          const view = (await apiFetch(`/jobs/${activeJobId}`)) as JobPollView;
+          if (!cancelled) {
+            setLiveStage(view.stage);
+            setLivePercent(view.percent);
+            setLiveState(view.status);
+            setElapsedMs(Date.now() - startedAt);
+          }
+          return view;
+        },
         loadGlb,
         onStatus: (status) => {
           if (!cancelled) setJobStatus(status);
@@ -144,19 +167,100 @@ function ModelPage() {
                   material={mat}
                   confidenceOverlay={overlay}
                   confidenceData={confidenceData}
+                  renderMode={renderMode}
+                  rotation={rotation}
+                  resetSignal={resetSignal}
+                  onMeshStats={setMeshStats}
                 />
               </Suspense>
             ) : (
-              <div className="flex h-full items-center justify-center p-6 text-center text-muted">
-                {jobError ? <span className="text-danger">{jobError}</span> : jobStatus || "Waiting for worker output…"}
-              </div>
+              <Suspense fallback={<div className="skel h-full w-full" />}>
+                <ProcessingStudio
+                  stage={liveStage}
+                  percent={livePercent}
+                  status={liveState}
+                  elapsedMs={elapsedMs}
+                  error={jobError}
+                />
+              </Suspense>
             )}
           </div>
-          <aside className="glass h-fit p-4">
-            <h1 className="text-2xl text-fg">Reconstructed model</h1>
-            <p className="mt-1 text-sm text-muted">Asset {activeAssetId}</p>
-            {jobStatus ? <p className="mt-2 text-sm text-primary">{jobStatus}</p> : null}
-            {jobError ? <p className="mt-2 text-sm text-danger">{jobError}</p> : null}
+          <aside className="glass h-fit space-y-4 p-4">
+            <div>
+              <h1 className="text-2xl text-fg">Reconstructed model</h1>
+              <p className="mt-1 text-sm text-muted">Asset {activeAssetId}</p>
+              {jobStatus ? <p className="mt-2 text-sm text-primary">{jobStatus}</p> : null}
+              {jobError ? <p className="mt-2 text-sm text-danger">{jobError}</p> : null}
+            </div>
+            {glbData ? (
+              <div className="space-y-3 border-t border-border pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-muted">Render mode</span>
+                  <div className="flex gap-1">
+                    {(["textured", "solid", "wireframe"] as const).map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => setRenderMode(mode)}
+                        className={`rounded-md px-2 py-1 text-xs capitalize ${
+                          renderMode === mode ? "bg-primary text-white" : "bg-surface-2 text-muted"
+                        }`}
+                      >
+                        {mode}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="space-y-1.5 text-xs text-muted">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold uppercase tracking-wider">Orientation (deg)</span>
+                    <button
+                      type="button"
+                      className="text-primary underline"
+                      onClick={() => {
+                        setRotation([0, 0, 0]);
+                        setResetSignal((s) => s + 1);
+                      }}
+                    >
+                      Reset view
+                    </button>
+                  </div>
+                  {(["X", "Y", "Z"] as const).map((axis, idx) => (
+                    <label key={axis} className="flex items-center gap-2">
+                      <span className="w-4">{axis}</span>
+                      <input
+                        className="w-full"
+                        type="range"
+                        min={-180}
+                        max={180}
+                        step={5}
+                        value={rotation[idx]}
+                        onChange={(e) => {
+                          const next: [number, number, number] = [...rotation];
+                          next[idx] = Number(e.target.value);
+                          setRotation(next);
+                        }}
+                      />
+                      <span className="w-9 text-right">{rotation[idx]}°</span>
+                    </label>
+                  ))}
+                </div>
+                {meshStats ? (
+                  <div className="rounded-lg bg-surface-2/70 p-2.5 text-xs text-muted">
+                    <p className="font-semibold text-fg">Mesh statistics</p>
+                    <p>
+                      {meshStats.vertexCount.toLocaleString()} vertices · {meshStats.triangleCount.toLocaleString()} triangles
+                    </p>
+                    <p>
+                      Surface: {meshStats.hasTexture ? "PBR Texture" : meshStats.hasVertexColors ? "Vertex Colors" : "Default"}
+                    </p>
+                    <p>
+                      Bounds: {meshStats.boundingSize[0]} × {meshStats.boundingSize[1]} × {meshStats.boundingSize[2]}
+                    </p>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
             {glbData ? (
               confidenceData ? (
                 <div className="mt-3 space-y-1.5">

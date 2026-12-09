@@ -3,15 +3,18 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  estimateRemainingMs,
   formatElapsed,
   formatGlbLoadError,
   gpuModelUrl,
+  mapJobToStudioStageIndex,
   POLL_FAST_INTERVAL_MS,
   POLL_MAX_DURATION_MS,
   POLL_SLOW_INTERVAL_MS,
   pollJobUntilDone,
   resolveActiveJobId,
   shouldRenderBrowserEstimate,
+  STUDIO_STAGES,
 } from "./gpu-flow.ts";
 
 describe("dashboard GPU navigation", () => {
@@ -151,5 +154,26 @@ describe("model job polling", () => {
     assert.equal(loadCalls, 0);
     assert.deepEqual(errors, []);
     assert.equal(statuses[statuses.length - 1], "Still running. Reload this page or open it from History.");
+  });
+});
+
+describe("processing studio mapping & ETA", () => {
+  it("maps backend stages and percents across all 8 studio stages", () => {
+    assert.equal(STUDIO_STAGES.length, 8);
+    assert.equal(mapJobToStudioStageIndex("queued", 0), 0);
+    assert.equal(mapJobToStudioStageIndex("removing_background", 7), 1);
+    assert.equal(mapJobToStudioStageIndex("recognizing", 28), 2);
+    assert.equal(mapJobToStudioStageIndex("generating", 45), 3);
+    assert.equal(mapJobToStudioStageIndex("generating", 58), 4);
+    assert.equal(mapJobToStudioStageIndex("generating", 70), 5);
+    assert.equal(mapJobToStudioStageIndex("confidence", 78), 6);
+    assert.equal(mapJobToStudioStageIndex("uploading", 95), 7);
+  });
+
+  it("estimates remaining time only when measurable", () => {
+    assert.equal(estimateRemainingMs(1000, 10), null);
+    assert.equal(estimateRemainingMs(10_000, 5), null);
+    assert.equal(estimateRemainingMs(10_000, 100), null);
+    assert.equal(estimateRemainingMs(10_000, 50), 10_000);
   });
 });
