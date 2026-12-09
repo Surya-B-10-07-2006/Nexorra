@@ -309,29 +309,6 @@ const STAGES = [
   [92, "Packing GLB"],
 ];
 
-export function enqueueJob(projectId: string) {
-  const p = getProject(projectId);
-  if (!p) throw err("NOT_FOUND", "Project not found.");
-  if (p.assetIds.length < 1) throw err("NO_IMAGES", "Add at least one photo before generating.");
-  const job: Job = {
-    id: uid("job"),
-    projectId,
-    status: "queued",
-    stage: "Queued",
-    percent: 0,
-    retries: 0,
-    heartbeat: Date.now(),
-  };
-  db = {
-    ...db,
-    jobs: [...db.jobs, job],
-    projects: db.projects.map((x) => (x.id === projectId ? { ...x, jobId: job.id } : x)),
-  };
-  save();
-  runJob(job.id);
-  return job;
-}
-
 const timers = new Map<string, number>();
 
 function runJob(id: string) {

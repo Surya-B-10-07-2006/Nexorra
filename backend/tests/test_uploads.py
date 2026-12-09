@@ -98,8 +98,37 @@ def test_warn_preprocessing_thresholds(caplog):
         low = warn_preprocessing(img, {"foreground_ratio": 0.10, "bg_edge_density": 5.0}, job_id="j1")
         high = warn_preprocessing(img, {"foreground_ratio": 0.92, "bg_edge_density": 5.0}, job_id="j2")
         busy = warn_preprocessing(img, {"foreground_ratio": 0.45, "bg_edge_density": 35.0}, job_id="j3")
-        ok = warn_preprocessing(img, {"foreground_ratio": 0.45, "bg_edge_density": 5.0}, job_id="j4")
+        noisy = warn_preprocessing(img, {"foreground_ratio": 0.45, "bg_edge_density": 18.0}, job_id="j4")
+        ok = warn_preprocessing(img, {"foreground_ratio": 0.45, "bg_edge_density": 5.0}, job_id="j5")
     assert len(low) == 1 and "10.0%" in low[0]
     assert len(high) == 1 and "92.0%" in high[0]
     assert len(busy) == 1 and "busy scene" in busy[0]
+    assert len(noisy) == 1 and "speckled noise" in noisy[0]
     assert ok == []
+
+
+def test_preprocess_remove_bg_preserves_rgba_and_despeckles(monkeypatch):
+    import types
+
+    rgba = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
+    for y in range(32, 96):
+        for x in range(32, 96):
+            rgba.putpixel((x, y), (200, 30, 30, 255))
+    # Isolated 1px artifact in corner
+    rgba.putpixel((4, 4), (255, 255, 255, 255))
+
+    buf = io.BytesIO()
+    rgba.save(buf, format="PNG")
+    fake_cut = buf.getvalue()
+
+    fake_rembg = types.ModuleType("rembg")
+    fake_rembg.remove = lambda _raw: fake_cut
+    monkeypatch.setitem(sys.modules, "rembg", fake_rembg)
+
+    out_bytes, _meta = preprocess_image(_image_bytes(128, 128, "PNG"), remove_bg=True)
+    with Image.open(io.BytesIO(out_bytes)) as out_img:
+        assert out_img.size == (512, 512)
+        assert out_img.mode == "RGBA"
+        # Corners remain transparent (no gray background replacement, artifact despeckled)
+        assert out_img.getpixel((0, 0))[3] == 0
+        assert out_img.getpixel((256, 256))[3] > 200

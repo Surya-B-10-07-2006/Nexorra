@@ -6,9 +6,7 @@ import {
   analyzeFiles,
   attachAssets,
   correctLabel,
-  enqueueJob,
   getProject,
-  jobOf,
   projectAssets,
   recoverStale,
 } from "@/lib/studio";
@@ -27,7 +25,6 @@ function NewPage() {
   const navigate = useNavigate();
   const project = ready ? getProject(projectId) : null;
   const assets = ready && project ? projectAssets(project.id) : [];
-  const job = ready && project ? jobOf(project.id) : null;
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [label, setLabel] = useState("");
@@ -36,14 +33,7 @@ function NewPage() {
   useEffect(() => {
     if (!ready || !projectId) return;
     recoverStale();
-    const t = window.setInterval(() => {
-      const j = jobOf(projectId);
-      if (j?.status === "done" && j.versionId) {
-        navigate({ to: "/model", search: { version: j.versionId, asset: "", job: "" } });
-      }
-    }, 3000);
-    return () => window.clearInterval(t);
-  }, [ready, projectId, navigate, job?.status, job?.versionId]);
+  }, [ready, projectId]);
 
   useEffect(() => {
     if (assets[0] && !label) setLabel(assets[0].label);
@@ -212,38 +202,8 @@ function NewPage() {
                 <button className="btn btn-primary" type="button" onClick={() => void generateOnGpu()}>
                   Generate on GPU
                 </button>
-                <button
-                  className="btn btn-ghost"
-                  type="button"
-                  disabled={job?.status === "running" || job?.status === "queued"}
-                  onClick={() => {
-                    setError("");
-                    try {
-                      enqueueJob(project.id);
-                    } catch (e) {
-                      setError(e instanceof Error ? e.message : "Could not start.");
-                    }
-                  }}
-                >
-                  Estimate in browser
-                </button>
               </div>
               {gpuNote ? <p className="mt-2 text-sm text-muted">{gpuNote}</p> : null}
-            </div>
-          ) : null}
-          {job ? (
-            <div className="glass p-4">
-              <p className="text-fg">
-                Preview (not reconstructed) · {job.stage} · {job.percent}%
-              </p>
-              <div className="mt-2 h-2 overflow-hidden rounded-full bg-bg">
-                <div className="h-full bg-primary" style={{ width: `${job.percent}%` }} />
-              </div>
-              <p className="mt-2 text-sm text-muted">
-                Status {job.status}
-                {job.retries ? ` · retries ${job.retries}/3` : ""}
-              </p>
-              {job.error ? <p className="mt-1 text-sm text-danger">{job.error}</p> : null}
             </div>
           ) : null}
         </div>

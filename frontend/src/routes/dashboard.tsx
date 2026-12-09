@@ -22,7 +22,6 @@ import {
   attachAssets,
   createProject,
   deleteProject,
-  enqueueJob,
   jobOf,
   myProjects,
   projectAssets,
@@ -187,15 +186,13 @@ function Dashboard() {
           }
           setUploadProgress(100);
           setUploadNotice("Photos uploaded and GPU reconstruction queued.");
-        } catch {
-          enqueueJob(project.id);
-          setUploadProgress(100);
-          setUploadNotice("Backend offline — running browser Preview (not reconstructed) job.");
+        } catch (err) {
+          setUploadError(err instanceof Error ? err.message : "GPU upload failed.");
+          setUploadProgress(null);
         }
       } else {
-        enqueueJob(project.id);
-        setUploadProgress(100);
-        setUploadNotice("Running browser Preview (not reconstructed) job.");
+        setUploadError("Sign in required to run GPU reconstruction.");
+        setUploadProgress(null);
       }
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : "Upload failed.");

@@ -68,7 +68,7 @@ const FEATURES = [
   {
     title: "Async GPU Worker",
     badge: "worker/",
-    body: "Runs TripoSR, rembg, and OpenCLIP on Colab T4 or local GPU via an API tunnel, reporting stage-by-stage progress.",
+    body: "Runs SF3D (or TripoSR), rembg, and OpenCLIP on Kaggle Notebooks T4 GPU (or local GPU) via an API tunnel, reporting stage-by-stage progress.",
     Icon: Cpu,
   },
   {
@@ -83,8 +83,7 @@ const BUILT_ITEMS = [
   "Supabase Auth (email/password) with Row Level Security on profiles, projects, assets, and versions",
   "Photo quality scoring (blur, lighting, glare, resolution, framing) and retake tips",
   "Interactive Three.js Studio with GLB/OBJ/STL export and material controls",
-  "Asynchronous FastAPI job queue + Colab T4 GPU worker (TripoSR / rembg / OpenCLIP)",
-  "In-browser fallback mesh marked as Preview (not reconstructed) placeholder when worker is offline",
+  "Asynchronous FastAPI job queue + GPU worker (SF3D / TripoSR / rembg / OpenCLIP)",
 ];
 
 const PLANNED_ITEMS = [
@@ -333,10 +332,8 @@ function Home() {
                 <p className="text-xs font-semibold uppercase tracking-wider text-primary">Transparency</p>
                 <h2 className="mt-2 text-3xl font-semibold text-fg sm:text-4xl">Honest project status</h2>
                 <p className="mt-3 text-muted">
-                  Note: The Studio&apos;s in-browser mesh is a{" "}
-                  <strong className="font-semibold text-fg">placeholder estimate</strong> (
-                  <code className="rounded bg-surface-2 px-1.5 py-0.5 text-xs">Preview (not reconstructed)</code>) when
-                  the backend or GPU worker is offline. Real 3D reconstruction requires the GPU worker.
+                  3D reconstruction runs asynchronously on the GPU worker (Stable Fast 3D by default, with TripoSR
+                  available via <code className="rounded bg-surface-2 px-1.5 py-0.5 text-xs">MODEL_BACKEND</code>).
                 </p>
               </div>
             </Reveal>

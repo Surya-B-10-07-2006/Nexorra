@@ -281,11 +281,8 @@ import torch.nn.functional as F
 
 use_bf16 = "cuda" in device and torch.cuda.get_device_capability()[0] >= 8
 autocast_ctx = (
-    torch.autocast(
-        device_type=device,
-        dtype=torch.bfloat16 if use_bf16 else torch.float16,
-    )
-    if "cuda" in device
+    torch.autocast(device_type=device, dtype=torch.bfloat16)
+    if use_bf16
     else nullcontext()
 )
 

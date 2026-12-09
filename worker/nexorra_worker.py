@@ -1,4 +1,4 @@
-"""Colab GPU worker. Claims Postgres jobs and runs rembg → OpenCLIP → SF3D/TripoSR → confidence → upload.
+"""Kaggle Notebooks GPU worker. Claims Postgres jobs and runs rembg → OpenCLIP → SF3D/TripoSR → confidence → upload.
 
 The API process never imports these models. This file does, and only inside the stage functions.
 """
@@ -157,6 +157,13 @@ def warn_preprocessing(
         )
         logger.warning(msg)
         warnings.append(msg)
+    elif bg_edge >= 15.0:
+        msg = (
+            f"{prefix}background has speckled noise or artifacts "
+            f"(bg_edge_density={bg_edge:.1f}); use a cleaner plain background for sharper textures."
+        )
+        logger.warning(msg)
+        warnings.append(msg)
 
     meta["warnings"] = warnings
     return warnings
@@ -170,7 +177,7 @@ def preprocess_image(
     bg_color: tuple[int, int, int] = BG_COLOR,
 ) -> tuple[bytes, dict]:
     """Convert to RGB, optionally remove background, crop with margin, pad square, and LANCZOS-resize."""
-    from PIL import Image
+    from PIL import Image, ImageFilter
 
     with Image.open(io.BytesIO(image)) as raw:
         orig_w, orig_h = raw.size
@@ -178,6 +185,7 @@ def preprocess_image(
 
     fg_ratio: float | None = None
     bg_edge_density: float = 0.0
+    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
 
     if remove_bg:
         from rembg import remove
@@ -187,7 +195,26 @@ def preprocess_image(
         cut_bytes = remove(buf.getvalue())
         with Image.open(io.BytesIO(cut_bytes)) as cut:
             rgba = cut.convert("RGBA")
-            alpha = rgba.getchannel("A")
+            # Despeckle isolated alpha artifacts (e.g. compression noise or stray dots)
+            alpha = rgba.getchannel("A").filter(ImageFilter.MedianFilter(size=3))
+            alpha = alpha.point(lambda p: 0 if p <= 16 else p)
+            try:
+                import numpy as np
+                from scipy.ndimage import label as _cc_label
+
+                alpha_np = np.asarray(alpha, dtype=np.uint8)
+                labeled, num_features = _cc_label(alpha_np > 16)
+                if num_features > 1:
+                    counts = np.bincount(labeled.ravel())
+                    counts[0] = 0
+                    max_area = int(counts.max())
+                    if max_area > 0:
+                        keep = np.isin(labeled, np.where(counts >= max(1, int(max_area * 0.02)))[0])
+                        alpha_np = np.where(keep, alpha_np, 0)
+                        alpha = Image.fromarray(alpha_np, mode="L")
+            except ImportError:
+                pass
+            rgba.putalpha(alpha)
             if debug_dir is not None:
                 debug_dir.mkdir(parents=True, exist_ok=True)
                 alpha.save(debug_dir / "rembg_alpha_mask.png", format="PNG")
@@ -198,21 +225,22 @@ def preprocess_image(
             bbox = alpha.getbbox()
             if bbox:
                 x0, y0, x1, y1 = bbox
-                margin = max(4, int(max(x1 - x0, y1 - y0) * 0.05))
+                margin = max(4, int(max(x1 - x0, y1 - y0) * 0.08))
                 x0 = max(0, x0 - margin)
                 y0 = max(0, y0 - margin)
                 x1 = min(rgba.width, x1 + margin)
                 y1 = min(rgba.height, y1 + margin)
                 rgba = rgba.crop((x0, y0, x1, y1))
-            bg = Image.new("RGB", rgba.size, bg_color)
-            bg.paste(rgba, mask=rgba.getchannel("A"))
-            rgb = bg
 
-    side = max(rgb.width, rgb.height)
-    square = Image.new("RGB", (side, side), bg_color)
-    square.paste(rgb, ((side - rgb.width) // 2, (side - rgb.height) // 2))
-    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
-    resized = square.resize((target_size, target_size), resample=resample)
+        side = max(rgba.width, rgba.height)
+        square = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+        square.paste(rgba, ((side - rgba.width) // 2, (side - rgba.height) // 2))
+        resized = square.resize((target_size, target_size), resample=resample)
+    else:
+        side = max(rgb.width, rgb.height)
+        square = Image.new("RGB", (side, side), bg_color)
+        square.paste(rgb, ((side - rgb.width) // 2, (side - rgb.height) // 2))
+        resized = square.resize((target_size, target_size), resample=resample)
 
     out = io.BytesIO()
     resized.save(out, format="PNG")
@@ -339,29 +367,19 @@ def _stage_generating_sf3d(image: bytes, work: Path) -> tuple[bytes, bytes, byte
     work.mkdir(parents=True, exist_ok=True)
     model, device = load_sf3d_model()
     with Image.open(io.BytesIO(image)) as raw_img:
-        if raw_img.mode == "RGBA":
-            pil_image = raw_img.copy()
-        else:
-            # preprocess_image outputs a 512x512 RGB PNG; SF3D requires RGBA with foreground alpha.
-            try:
-                from rembg import remove as rembg_remove
-
-                pil_image = rembg_remove(raw_img.convert("RGB")).convert("RGBA")
-            except Exception:
-                pil_image = raw_img.convert("RGBA")
+        pil_image = raw_img.convert("RGBA")
     bake_resolution = int(os.environ.get("SF3D_TEXTURE_RESOLUTION", "1024"))
     remesh_option = os.environ.get("SF3D_REMESH", "none")
     target_vertex_count = int(os.environ.get("SF3D_VERTEX_COUNT", "-1"))
 
     import torch.nn.functional as F
 
+    # T4 (sm_75) lacks native bfloat16; run SF3D in float32 (nullcontext) so TextureBaker/albedo
+    # keep full dynamic range without float16 texture degradation, while _t4_sdpa chunks attention in fp16.
     use_bf16 = "cuda" in device and torch.cuda.get_device_capability()[0] >= 8
     autocast_ctx = (
-        torch.autocast(
-            device_type=device,
-            dtype=torch.bfloat16 if use_bf16 else torch.float16,
-        )
-        if "cuda" in device
+        torch.autocast(device_type=device, dtype=torch.bfloat16)
+        if use_bf16
         else nullcontext()
     )
     if torch.cuda.is_available():
@@ -414,6 +432,13 @@ def _stage_generating_sf3d(image: bytes, work: Path) -> tuple[bytes, bytes, byte
         F.scaled_dot_product_attention = orig_sdpa
 
     mesh = meshes[0] if isinstance(meshes, list) else meshes
+    if os.environ.get("SF3D_SMOOTH", "1") == "1" and hasattr(mesh, "vertices") and len(mesh.vertices) > 0:
+        try:
+            import trimesh.smoothing as _tsmooth
+
+            _tsmooth.filter_taubin(mesh, lamb=0.5, nu=-0.53, iterations=5)
+        except Exception as smooth_exc:
+            logger.warning("Taubin smoothing skipped: %s", smooth_exc)
     v_count = len(mesh.vertices) if hasattr(mesh, "vertices") else 0
     bounds = mesh.bounds.tolist() if hasattr(mesh, "bounds") and mesh.bounds is not None else None
     logger.info("SF3D mesh generated: vertices=%d bounds=%s", v_count, bounds)
@@ -450,7 +475,13 @@ def _stage_generating_triposr(image: bytes, work: Path) -> tuple[bytes, bytes, b
         TSR.load_state_dict = orig_load_state_dict
     model.renderer.set_chunk_size(8192)
     model.to("cuda" if torch.cuda.is_available() else "cpu")
-    scene = model([Image.open(io.BytesIO(image)).convert("RGB")], device=model.device)
+    with Image.open(io.BytesIO(image)) as raw_img:
+        if raw_img.mode == "RGBA":
+            rgb_img = Image.new("RGB", raw_img.size, BG_COLOR)
+            rgb_img.paste(raw_img, mask=raw_img.getchannel("A"))
+        else:
+            rgb_img = raw_img.convert("RGB")
+    scene = model([rgb_img], device=model.device)
     meshes = model.extract_mesh(scene, True, resolution=mc_resolution)
     mesh = meshes[0]
     v_count = len(mesh.vertices) if hasattr(mesh, "vertices") else 0
@@ -793,10 +824,10 @@ def preflight_backend(backend: str, token: str) -> None:
         raise SystemExit(1)
 
     if auth_status == 403:
-        print("WORKER_TOKEN mismatch between Colab and backend/.env")
+        print("WORKER_TOKEN mismatch between Kaggle and backend/.env")
         raise SystemExit(1)
     if auth_status == 401:
-        print(f"WORKER_TOKEN mismatch between Colab and backend/.env (status=401): {auth_body[:200]}")
+        print(f"WORKER_TOKEN mismatch between Kaggle and backend/.env (status=401): {auth_body[:200]}")
         raise SystemExit(1)
     if auth_status not in (200, 404):
         print(f"Preflight auth failed for {safe_auth} (status={auth_status}): {auth_body[:200]}")
@@ -876,7 +907,7 @@ def main():
     database_url = select_database_url()
     backend = os.environ.get("PUBLIC_BACKEND_URL") or os.environ["BACKEND_URL"]
     token = os.environ["WORKER_TOKEN"]
-    worker_id = os.environ.get("WORKER_ID", "colab-t4")
+    worker_id = os.environ.get("WORKER_ID", "kaggle-t4")
     pool = create_pool(database_url)
     try:
         poll_forever(pool, worker_id, backend, token, pipeline=os.environ.get("NEXORRA_PIPELINE", "gpu"))

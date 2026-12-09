@@ -5,11 +5,33 @@ Nexorra is a 3D asset generation studio and pipeline that turns prompts and refe
 ## Architecture
 
 ```
-Studio (frontend/) ──► API (backend/) ──► Supabase Postgres ◄── Colab worker (worker/)
+Studio (frontend/) ──► API (backend/) ──► Supabase Postgres ◄── GPU worker (worker/)
         │                     ▲                  │                        │
         └── Supabase Auth ────┘          Supabase Storage                 │
                                          ▲                                │
                                          └────────── API tunnel ──────────┘
+```
+
+## Project Structure
+
+```text
+Nexorra/
+├── frontend/                  # TanStack Start + React 19 + Three.js Studio
+│   ├── src/
+│   │   ├── components/        # 3D GLB viewer (viewer.tsx), layout chrome, auth UI
+│   │   ├── lib/               # API client, CSP builder, GPU polling helpers, studio state
+│   │   └── routes/            # /, /dashboard, /new, /model, /history, /settings, /login
+│   └── package.json
+├── backend/                   # FastAPI API + Postgres job queue + Supabase/local storage
+│   ├── app/
+│   │   ├── routers/           # /projects, /assets, /jobs, /api/internal, /auth
+│   │   └── services/          # job_queue, storage, auth, meshops, scoring, limits
+│   ├── migrations/            # Postgres schema & Supabase RLS migrations
+│   └── tests/                 # pytest suite
+└── worker/                    # GPU reconstruction worker (SF3D default, TripoSR optional)
+    ├── nexorra_worker.py      # rembg -> OpenCLIP -> SF3D/TripoSR -> confidence -> upload
+    ├── build_notebook.py      # Generates colab_worker.ipynb (optional notebook)
+    └── colab_worker.ipynb     # Optional T4 GPU worker notebook
 ```
 
 > **Deployment note:** When deploying the frontend to Vercel, set the **Root Directory** to `frontend`.
@@ -31,7 +53,7 @@ Copy `.env.example` to `.env` at the repo root (`.env` is gitignored and never c
 | `STORAGE_ROOT` | Local fallback storage directory | `backend/storage` |
 | `CORS_ORIGINS` | Allowed frontend origins | `http://localhost:8080` |
 | `VITE_API_URL` | Backend URL for Vite Studio | `http://localhost:8000` |
-| `PUBLIC_BACKEND_URL` | Tunnel URL for Colab worker (optional) | `https://your-tunnel.trycloudflare.com` |
+| `PUBLIC_BACKEND_URL` | Tunnel URL for Kaggle GPU worker (optional) | `https://your-tunnel.trycloudflare.com` |
 
 ## Supabase Setup (Database, Storage & Auth)
 
@@ -69,24 +91,23 @@ Copy `.env.example` to `.env` at the repo root (`.env` is gitignored and never c
    npm run dev:worker
    ```
 
-## Run with Colab
+## Run with Kaggle Notebooks (GPU)
 
 1. Start the FastAPI backend on port `8000` (e.g. `npm run dev` or `uvicorn app.main:app --port 8000`).
 2. Expose **port `8000`** (not `8080`, which is the Vite frontend):
    ```sh
    ngrok http 8000
    ```
-3. Copy the HTTPS tunnel URL to `PUBLIC_BACKEND_URL` in `backend/.env` (or root `.env`) and in Colab Secrets (`BACKEND_URL` / `PUBLIC_BACKEND_URL`).
+3. Copy the HTTPS tunnel URL to `PUBLIC_BACKEND_URL` in `backend/.env` (or root `.env`) and to `BACKEND_URL` in Kaggle **Add-ons → Secrets** (alongside `DATABASE_URL`, `WORKER_TOKEN`, and `HF_TOKEN`).
 4. Open `<PUBLIC_BACKEND_URL>/health` in a browser first and confirm it returns `{"ok": true}` (not Vite's `"Blocked request"` page).
-5. Open `worker/colab_worker.ipynb` in Google Colab (T4 GPU), ensure `DATABASE_URL`, `BACKEND_URL`, `WORKER_TOKEN`, and `HF_TOKEN` are set in Colab Secrets, and run the cells top-to-bottom.
+5. Create a Kaggle Notebook with **Accelerator: GPU T4 x2** and **Internet: On**, clone this repo + `Stability-AI/stable-fast-3d`, and run `nexorra_worker.poll_forever(...)`.
 
 ## Known Limits
 
 - When `STORAGE_BACKEND=local`, outputs are stored on the local disk (`STORAGE_ROOT`). Use `STORAGE_BACKEND=supabase` for cloud object storage.
-- The Colab worker depends on the tunnel (`PUBLIC_BACKEND_URL`). If the tunnel URL changes, update `BACKEND_URL` in Colab.
-- The Studio's in-browser mesh is a placeholder estimate (`Preview (not reconstructed)`) when the backend/worker is offline.
-- Real 3D reconstruction (`TripoSR` / `rembg` / `OpenCLIP`) requires a GPU worker (e.g., Colab T4).
-- Pre-existing TypeScript typecheck errors remain in four frontend route files (`dashboard.tsx`, `history.tsx`, `model.tsx`, and `new.tsx`).
+- The Kaggle GPU worker depends on the tunnel (`PUBLIC_BACKEND_URL`). If the tunnel URL changes, update `BACKEND_URL` in your Kaggle Secrets.
+- Real 3D reconstruction (`SF3D` / `TripoSR` / `rembg` / `OpenCLIP`) requires a GPU worker (`MODEL_BACKEND=sf3d` by default, or `MODEL_BACKEND=triposr`).
+- Single-view reconstruction cannot directly observe occluded cavities (such as the deep inside of a mug from a side angle); unseen surfaces are AI-inferred and highlighted as inferred in the confidence overlay.
 
 ## Tests
 

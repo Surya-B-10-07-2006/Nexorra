@@ -5,11 +5,8 @@ import { apiBaseUrl, apiFetch, apiToken, downloadServerExport, lastGpu } from "@
 import { pollJobUntilDone, resolveActiveJobId, type JobPollView } from "@/lib/gpu-flow";
 import {
   currentUser,
-  downloadText,
   exportCheck,
   getVersion,
-  meshToObj,
-  meshToStl,
   projectVersions,
   saveMaterial,
   type ExportFormat,
@@ -33,11 +30,10 @@ function ModelPage() {
   useStudio();
   const version = ready ? getVersion(versionId) : null;
   const user = ready ? currentUser() : null;
-  const [ghost, setGhost] = useState(0.45);
   const [overlay, setOverlay] = useState(false);
   const [material, setMaterial] = useState<Material | null>(null);
   const [glbData, setGlbData] = useState<ArrayBuffer | null>(null);
-  const [confidenceValid, setConfidenceValid] = useState<boolean>(false);
+  const [confidenceData, setConfidenceData] = useState<Float32Array | null>(null);
   const [jobStatus, setJobStatus] = useState<string>("");
   const [jobError, setJobError] = useState<string>("");
   const mat = material ?? version?.material ?? { tint: "#d6d3d1", roughness: 0.55, metalness: 0.08 };
@@ -60,19 +56,21 @@ function ModelPage() {
       const response = await fetch(`${apiBaseUrl()}/assets/${activeAssetId}/model`, { headers });
       if (!response.ok) throw new Error(`Server GLB not ready (${response.status}).`);
       const buf = await response.arrayBuffer();
-      let hasConfidence = false;
+      let parsedConfidence: Float32Array | null = null;
       try {
         const confRes = await fetch(`${apiBaseUrl()}/assets/${activeAssetId}/confidence`, { headers });
         if (confRes.ok) {
           const confBuf = await confRes.arrayBuffer();
-          hasConfidence = confBuf.byteLength > 0 && confBuf.byteLength % 4 === 0;
+          if (confBuf.byteLength > 0 && confBuf.byteLength % 4 === 0) {
+            parsedConfidence = new Float32Array(confBuf);
+          }
         }
       } catch {
-        hasConfidence = false;
+        parsedConfidence = null;
       }
       if (!cancelled) {
         setGlbData(buf);
-        setConfidenceValid(hasConfidence);
+        setConfidenceData(parsedConfidence);
         setJobStatus("Reconstructed GLB loaded");
       }
     }
@@ -141,7 +139,12 @@ function ModelPage() {
           <div className="glass h-[70vh] min-h-80 overflow-hidden">
             {glbData ? (
               <Suspense fallback={<div className="skel h-full w-full" />}>
-                <ModelViewer glbData={glbData} material={mat} ghost={ghost} confidenceOverlay={overlay} />
+                <ModelViewer
+                  glbData={glbData}
+                  material={mat}
+                  confidenceOverlay={overlay}
+                  confidenceData={confidenceData}
+                />
               </Suspense>
             ) : (
               <div className="flex h-full items-center justify-center p-6 text-center text-muted">
@@ -155,11 +158,18 @@ function ModelPage() {
             {jobStatus ? <p className="mt-2 text-sm text-primary">{jobStatus}</p> : null}
             {jobError ? <p className="mt-2 text-sm text-danger">{jobError}</p> : null}
             {glbData ? (
-              confidenceValid ? (
-                <label className="mt-3 flex items-center gap-2 text-sm text-fg">
-                  <input type="checkbox" checked={overlay} onChange={(e) => setOverlay(e.target.checked)} />
-                  Confidence overlay (valid)
-                </label>
+              confidenceData ? (
+                <div className="mt-3 space-y-1.5">
+                  <label className="flex items-center gap-2 text-sm text-fg">
+                    <input type="checkbox" checked={overlay} onChange={(e) => setOverlay(e.target.checked)} />
+                    Confidence overlay (teal observed · amber AI-inferred)
+                  </label>
+                  {overlay ? (
+                    <p className="text-xs text-muted">
+                      Teal surfaces were observed in your photo; pale amber surfaces (such as the back or occluded interior) are AI-inferred rather than captured geometry.
+                    </p>
+                  ) : null}
+                </div>
               ) : (
                 <p className="mt-3 text-xs text-muted">Confidence data unavailable for this model.</p>
               )
@@ -189,32 +199,40 @@ function ModelPage() {
       ) : (
         <div className="grid gap-4 lg:grid-cols-[1fr_320px]">
           <div className="glass h-[70vh] min-h-80 overflow-hidden">
-            <Suspense fallback={<div className="skel h-full w-full" />}>
-              <ModelViewer mesh={version.mesh} glbData={glbData} material={mat} ghost={ghost} confidenceOverlay={overlay} />
-            </Suspense>
+            {glbData ? (
+              <Suspense fallback={<div className="skel h-full w-full" />}>
+                <ModelViewer
+                  glbData={glbData}
+                  material={mat}
+                  confidenceOverlay={overlay}
+                  confidenceData={confidenceData}
+                />
+              </Suspense>
+            ) : (
+              <div className="flex h-full items-center justify-center p-6 text-center text-muted">
+                {jobError ? <span className="text-danger">{jobError}</span> : jobStatus || "Waiting for GPU model…"}
+              </div>
+            )}
           </div>
           <aside className="grid gap-4">
             <div className="glass p-4">
               <h1 className="text-2xl text-fg">{version.label}</h1>
               <p className="mt-1 text-sm text-muted">
-                {glbData ? "Reconstructed GLB loaded." : "Preview (not reconstructed). Ghost surfaces are estimates, not measurements."}
+                {glbData ? "Reconstructed GLB loaded." : "No GPU-reconstructed GLB loaded for this version."}
               </p>
-              <label className="mt-4 block text-sm text-muted">
-                Ghost reveal {ghost.toFixed(2)}
-                <input
-                  className="mt-1 w-full"
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.01}
-                  value={ghost}
-                  onChange={(e) => setGhost(Number(e.target.value))}
-                />
-              </label>
-              <label className="mt-3 flex items-center gap-2 text-sm text-fg">
-                <input type="checkbox" checked={overlay} onChange={(e) => setOverlay(e.target.checked)} />
-                Confidence color (teal seen, pale inferred)
-              </label>
+              {confidenceData ? (
+                <div className="mt-3 space-y-1.5">
+                  <label className="flex items-center gap-2 text-sm text-fg">
+                    <input type="checkbox" checked={overlay} onChange={(e) => setOverlay(e.target.checked)} />
+                    Confidence overlay (teal observed · amber AI-inferred)
+                  </label>
+                  {overlay ? (
+                    <p className="text-xs text-muted">
+                      Teal surfaces were observed in your photo; pale amber surfaces (such as the back or occluded interior) are AI-inferred rather than captured geometry.
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
             <div className="glass p-4">
               <h2 className="text-lg text-fg">Material</h2>
@@ -260,15 +278,9 @@ function ModelPage() {
                 >
                   GLB from GPU
                 </button>
-                <button className="btn btn-ghost" onClick={() => version && downloadText(`${version.label}.obj`, meshToObj(version.mesh, mat), "text/plain")}>
-                  Browser OBJ preview
-                </button>
-                <button className="btn btn-ghost" onClick={() => version && downloadText(`${version.label}.stl`, meshToStl(version.mesh), "model/stl")}>
-                  Browser STL
-                </button>
               </div>
               <p className="mt-2 text-xs text-muted">
-                GLB from GPU is the worker file when a job has finished. Browser OBJ and STL are the in-browser estimate, not the TripoSR mesh.
+                Exports use the GPU-reconstructed mesh from the worker.
               </p>
             </div>
             <div className="glass p-4">
