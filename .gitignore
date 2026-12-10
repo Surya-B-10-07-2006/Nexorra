@@ -9,6 +9,8 @@ credentials.json
 # Dependencies
 node_modules/
 .venv/
+.venv_phase1/
+.venv*/
 venv/
 __pycache__/
 *.pyc
