@@ -10,7 +10,7 @@ from typing import Any
 
 
 def parse_glb_metrics(glb_bytes: bytes) -> dict[str, Any]:
-    """Parse glTF 2.0 binary (GLB) header, JSON, and bounds without external mesh libraries."""
+    """Parse glTF 2.0 binary (GLB) header and JSON chunk for geometry metrics."""
     if len(glb_bytes) < 20 or glb_bytes[:4] != b"glTF":
         raise ValueError("Invalid GLB header: missing glTF magic bytes")
     _magic, version, total_length = struct.unpack_from("<4sII", glb_bytes, 0)
@@ -75,6 +75,62 @@ def parse_glb_metrics(glb_bytes: bytes) -> dict[str, Any]:
     }
 
 
+def _connected_components_trimesh(glb_bytes: bytes) -> int | None:
+    """Return number of connected components using trimesh if available."""
+    try:
+        import trimesh
+
+        loaded = trimesh.load(io.BytesIO(glb_bytes), file_type="glb")
+        if hasattr(loaded, "geometry") and isinstance(loaded.geometry, dict):
+            meshes = list(loaded.geometry.values())
+        elif hasattr(loaded, "vertices"):
+            meshes = [loaded]
+        else:
+            return None
+        total = 0
+        for m in meshes:
+            if hasattr(m, "split"):
+                parts = m.split(only_watertight=False)
+                total += len(parts)
+            else:
+                total += 1
+        return total
+    except Exception:
+        return None
+
+
+def _normal_consistency_trimesh(glb_bytes: bytes) -> float | None:
+    """Return fraction of faces with consistent outward normals (0–1). None if unavailable."""
+    try:
+        import numpy as np
+        import trimesh
+
+        loaded = trimesh.load(io.BytesIO(glb_bytes), file_type="glb")
+        if hasattr(loaded, "geometry") and isinstance(loaded.geometry, dict):
+            meshes = list(loaded.geometry.values())
+        elif hasattr(loaded, "vertices"):
+            meshes = [loaded]
+        else:
+            return None
+        total_faces = 0
+        consistent_faces = 0
+        for m in meshes:
+            if not hasattr(m, "face_normals") or not hasattr(m, "faces"):
+                continue
+            fn = np.asarray(m.face_normals)
+            fc = np.asarray(m.triangles_center if hasattr(m, "triangles_center") else m.vertices[m.faces].mean(axis=1))
+            centroid = m.centroid if hasattr(m, "centroid") else fc.mean(axis=0)
+            outward = fc - centroid
+            dots = (fn * outward).sum(axis=1)
+            total_faces += len(dots)
+            consistent_faces += int((dots >= 0).sum())
+        if total_faces == 0:
+            return None
+        return round(consistent_faces / total_faces, 4)
+    except Exception:
+        return None
+
+
 def _mean_foreground_rgb(image_bytes: bytes) -> tuple[float, float, float] | None:
     try:
         from PIL import Image
@@ -107,11 +163,15 @@ def evaluate_reconstruction(
     warnings: list[str] = []
     failed: list[str] = []
 
+    # Geometry integrity
     if metrics["mesh_count"] >= 1 and metrics["vertex_count"] >= 3 and metrics["triangle_count"] >= 1:
-        passed.append(f"Mesh integrity OK ({metrics['vertex_count']} vertices, {metrics['triangle_count']} triangles).")
+        passed.append(
+            f"Mesh integrity OK ({metrics['vertex_count']} vertices, {metrics['triangle_count']} triangles)."
+        )
     else:
         failed.append("Mesh has no valid geometry primitives.")
 
+    # Bounding box
     sx, sy, sz = metrics["bounding_size"]
     max_dim = max(sx, sy, sz)
     min_dim = min(sx, sy, sz)
@@ -122,6 +182,7 @@ def evaluate_reconstruction(
     else:
         failed.append("Degenerate zero-volume bounding box.")
 
+    # Surface appearance
     if metrics["has_textures"] or metrics["has_vertex_colors"]:
         passed.append(
             "Surface appearance present ("
@@ -131,23 +192,68 @@ def evaluate_reconstruction(
     else:
         warnings.append("No PBR texture or vertex colors detected in GLB.")
 
+    # Connected components
+    components = _connected_components_trimesh(glb_bytes)
+    if components is not None:
+        metrics["connected_components"] = components
+        if components == 1:
+            passed.append("Single connected mesh component.")
+        elif components <= 3:
+            warnings.append(f"Mesh has {components} connected components; minor fragments may be present.")
+        else:
+            warnings.append(
+                f"Mesh has {components} connected components; isolated fragments detected. "
+                "Consider increasing the quality preset."
+            )
+
+    # Normal consistency
+    normal_score = _normal_consistency_trimesh(glb_bytes)
+    if normal_score is not None:
+        metrics["normal_consistency"] = normal_score
+        if normal_score >= 0.90:
+            passed.append(f"Normal consistency {normal_score:.1%}.")
+        elif normal_score >= 0.70:
+            warnings.append(f"Normal consistency {normal_score:.1%}; some inverted faces detected.")
+        else:
+            warnings.append(
+                f"Normal consistency {normal_score:.1%}; significant normal issues detected. "
+                "The mesh may render incorrectly in some viewers."
+            )
+
+    # Category-specific orientation checks
     cat = category.strip().lower()
     if cat in {"human", "character", "bottle", "building"} and max_dim > 0 and sy < sx * 0.5:
-        warnings.append(f"Category '{cat}' is typically upright, but Y extent ({sy:.3f}) is shorter than X ({sx:.3f}).")
+        warnings.append(
+            f"Category '{cat}' is typically upright, but Y extent ({sy:.3f}) is shorter than X ({sx:.3f})."
+        )
     elif cat in {"vehicle"} and max_dim > 0 and max(sx, sz) <= sy:
         warnings.append("Vehicle length/width should normally exceed height.")
 
+    # Input color reference
     fg_rgb = _mean_foreground_rgb(input_image_bytes) if input_image_bytes else None
     if fg_rgb is not None:
         metrics["input_mean_fg_rgb"] = list(fg_rgb)
+
+    # Texture resolution
+    if metrics["has_textures"]:
+        metrics["texture_available"] = True
+        passed.append("UV texture atlas present in GLB.")
+    else:
+        metrics["texture_available"] = False
+
+    metrics["distance_check_finite"] = all(math.isfinite(v) for v in metrics["bounding_size"])
 
     limitations = [
         "Single-view reconstruction cannot directly measure occluded back faces or deep interior cavities.",
     ]
     if not metrics["has_textures"] and metrics["has_vertex_colors"]:
         limitations.append("Model uses per-vertex colors rather than a baked UV texture atlas.")
+    if not metrics["has_textures"] and not metrics["has_vertex_colors"]:
+        limitations.append(
+            "No surface color data was recovered. The source image may lack sufficient texture contrast "
+            "or the reconstruction did not produce vertex colors."
+        )
 
-    metrics["distance_check_finite"] = all(math.isfinite(v) for v in metrics["bounding_size"])
     return {
         "category": cat,
         "metrics": metrics,

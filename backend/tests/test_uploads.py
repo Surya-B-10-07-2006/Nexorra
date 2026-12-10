@@ -107,7 +107,7 @@ def test_warn_preprocessing_thresholds(caplog):
     assert ok == []
 
 
-def test_preprocess_remove_bg_preserves_rgba_and_despeckles(monkeypatch):
+def test_preprocess_remove_bg_mid_grey_85_and_debug_saves(monkeypatch, tmp_path: Path):
     import types
 
     rgba = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
@@ -122,13 +122,17 @@ def test_preprocess_remove_bg_preserves_rgba_and_despeckles(monkeypatch):
     fake_cut = buf.getvalue()
 
     fake_rembg = types.ModuleType("rembg")
-    fake_rembg.remove = lambda _raw: fake_cut
+    fake_rembg.remove = lambda _raw, **_kw: fake_cut
     monkeypatch.setitem(sys.modules, "rembg", fake_rembg)
 
-    out_bytes, _meta = preprocess_image(_image_bytes(128, 128, "PNG"), remove_bg=True)
+    debug_dir = tmp_path / "dbg"
+    out_bytes, _meta = preprocess_image(_image_bytes(128, 128, "PNG"), remove_bg=True, debug_dir=debug_dir)
+    assert (debug_dir / "rembg_alpha_mask.png").is_file()
+    assert (debug_dir / "cleaned_fg_mask.png").is_file()
+    assert (debug_dir / "input_after_bg.png").is_file()
     with Image.open(io.BytesIO(out_bytes)) as out_img:
         assert out_img.size == (512, 512)
-        assert out_img.mode == "RGBA"
-        # Corners remain transparent (no gray background replacement, artifact despeckled)
-        assert out_img.getpixel((0, 0))[3] == 0
-        assert out_img.getpixel((256, 256))[3] > 200
+        assert out_img.mode == "RGB"
+        # Corners are mid-grey (127, 127, 127) and center is red foreground
+        assert out_img.getpixel((0, 0)) == (127, 127, 127)
+        assert out_img.getpixel((256, 256))[0] > 180

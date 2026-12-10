@@ -132,6 +132,7 @@ def _file(request: Request, asset_id: str, filename: str) -> Response:
         "model.stl": "model/stl",
         "mask.png": "image/png",
         "confidence.bin": "application/octet-stream",
+        "quality_report.json": "application/json",
     }[filename]
     return Response(content=data, media_type=media)
 
@@ -144,6 +145,11 @@ def model(asset_id: str, request: Request):
 @router.get("/assets/{asset_id}/confidence")
 def confidence(asset_id: str, request: Request):
     return _file(request, asset_id, "confidence.bin")
+
+
+@router.get("/assets/{asset_id}/quality-report")
+def quality_report(asset_id: str, request: Request):
+    return _file(request, asset_id, "quality_report.json")
 
 
 @router.get("/assets/{asset_id}/export/{filename}")

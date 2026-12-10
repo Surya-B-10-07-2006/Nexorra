@@ -368,6 +368,13 @@ class _InMemoryCursor:
                 job["stage_times"] = {**(job.get("stage_times") or {}), **patch}
                 job["updated_at"] = now
             return []
+        if q.startswith("UPDATE jobs SET outputs = COALESCE(outputs"):
+            patch, jid = dict(p[0]), str(p[1])
+            job = self._tables["jobs"].get(jid)
+            if job:
+                job["outputs"] = {**(job.get("outputs") or {}), **patch}
+                job["updated_at"] = now
+            return []
         if q.startswith("UPDATE jobs SET input_width ="):
             w, h, jid = p[0], p[1], str(p[2])
             job = self._tables["jobs"].get(jid)

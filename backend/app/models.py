@@ -23,6 +23,7 @@ class JobView(BaseModel):
     percent: int = 0
     error: str | None = None
     retries: int = 0
+    match_score: dict | None = None
 
 
 class HeartbeatBody(BaseModel):

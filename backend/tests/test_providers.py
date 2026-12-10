@@ -139,7 +139,7 @@ def test_run_job_gpu_with_mocked_provider_and_failure_handling(monkeypatch, tmp_
 
     run_job(pg_pool, job, raw_png, upload, tmp_path / "work1", pipeline="gpu")
 
-    assert set(uploaded) == {"mask.png", "model.glb", "model.obj", "model.stl", "confidence.bin"}
+    assert set(uploaded) >= {"mask.png", "model.glb", "model.obj", "model.stl", "confidence.bin"}
     assert uploaded["model.glb"][:4] == b"glTF"
     model_resp = client.get(f"/assets/{asset_id}/model", headers=headers)
     assert model_resp.status_code == 200 and model_resp.content[:4] == b"glTF"

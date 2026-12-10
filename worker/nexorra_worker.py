@@ -20,7 +20,7 @@ from psycopg.types.json import Jsonb
 
 from app.db import create_pool, select_database_url
 from app.services.job_queue import claim_job, complete_job, fail_job, heartbeat, recover_stale
-from app.services.job_state import STAGE_PERCENT
+from app.services.job_state import STAGE_PERCENT, OUTPUT_FILES
 
 logger = logging.getLogger("nexorra.worker")
 if not logger.handlers:
@@ -203,13 +203,23 @@ def preprocess_image(
     target_size: int = 512,
     debug_dir: Path | None = None,
     bg_color: tuple[int, int, int] = BG_COLOR,
+    foreground_ratio: float = 0.85,
 ) -> tuple[bytes, dict]:
-    """EXIF-orient, optionally segment foreground (preserving existing alpha), despeckle, pad square, and resize."""
+    """EXIF-orient, upscale <512px with Lanczos, threshold alpha 128, keep largest CC, 85% fg on mid-grey."""
     from PIL import Image, ImageFilter, ImageOps
+
+    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
 
     with Image.open(io.BytesIO(image)) as raw:
         raw = ImageOps.exif_transpose(raw)
         orig_w, orig_h = raw.size
+        # Upscale inputs under target_size (512 px) with Lanczos before segmentation
+        if min(orig_w, orig_h) < target_size:
+            scale = target_size / max(1, min(orig_w, orig_h))
+            raw = raw.resize(
+                (max(target_size, int(round(orig_w * scale))), max(target_size, int(round(orig_h * scale)))),
+                resample=resample,
+            )
         has_meaningful_alpha = False
         if raw.mode in ("RGBA", "LA") or "transparency" in raw.info:
             rgba_candidate = raw.convert("RGBA")
@@ -223,7 +233,6 @@ def preprocess_image(
 
     fg_ratio: float | None = None
     bg_edge_density: float = 0.0
-    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
 
     if remove_bg:
         if has_meaningful_alpha:
@@ -238,23 +247,21 @@ def preprocess_image(
             with Image.open(io.BytesIO(cut_bytes)) as cut:
                 rgba = cut.convert("RGBA")
 
-        # Despeckle isolated alpha artifacts (e.g. compression noise or stray dots)
+        # Alpha threshold 128 + despeckle + keep only the largest connected component
         alpha = rgba.getchannel("A").filter(ImageFilter.MedianFilter(size=3))
-        alpha = alpha.point(lambda p: 0 if p <= 16 else p)
+        alpha = alpha.point(lambda p: 255 if p >= 128 else 0)
         try:
             import numpy as np
             from scipy.ndimage import label as _cc_label
 
             alpha_np = np.asarray(alpha, dtype=np.uint8)
-            labeled, num_features = _cc_label(alpha_np > 16)
+            labeled, num_features = _cc_label(alpha_np >= 128)
             if num_features > 1:
                 counts = np.bincount(labeled.ravel())
                 counts[0] = 0
-                max_area = int(counts.max())
-                if max_area > 0:
-                    keep = np.isin(labeled, np.where(counts >= max(1, int(max_area * 0.02)))[0])
-                    alpha_np = np.where(keep, alpha_np, 0)
-                    alpha = Image.fromarray(alpha_np, mode="L")
+                largest_id = int(counts.argmax())
+                alpha_np = np.where(labeled == largest_id, 255, 0).astype(np.uint8)
+                alpha = Image.fromarray(alpha_np, mode="L")
         except ImportError:
             pass
         rgba.putalpha(alpha)
@@ -267,18 +274,25 @@ def preprocess_image(
         bg_edge_density = round(_background_edge_density(rgb, alpha), 2)
         bbox = alpha.getbbox()
         if bbox:
-            x0, y0, x1, y1 = bbox
-            margin = max(4, int(max(x1 - x0, y1 - y0) * 0.08))
-            x0 = max(0, x0 - margin)
-            y0 = max(0, y0 - margin)
-            x1 = min(rgba.width, x1 + margin)
-            y1 = min(rgba.height, y1 + margin)
-            rgba = rgba.crop((x0, y0, x1, y1))
+            rgba = rgba.crop(bbox)
 
-        side = max(rgba.width, rgba.height)
-        square = Image.new("RGBA", (side, side), (0, 0, 0, 0))
-        square.paste(rgba, ((side - rgba.width) // 2, (side - rgba.height) // 2))
-        resized = square.resize((target_size, target_size), resample=resample)
+        # Place foreground at foreground_ratio (default 85%) of the 512 frame on mid-grey (127,127,127)
+        fg_target = max(1, int(round(target_size * foreground_ratio)))
+        fg_max = max(1, max(rgba.width, rgba.height))
+        fg_scale = fg_target / fg_max
+        fg_w = max(1, min(target_size, int(round(rgba.width * fg_scale))))
+        fg_h = max(1, min(target_size, int(round(rgba.height * fg_scale))))
+        fg_resized = rgba.resize((fg_w, fg_h), resample=resample)
+
+        ox = (target_size - fg_w) // 2
+        oy = (target_size - fg_h) // 2
+        resized = Image.new("RGB", (target_size, target_size), bg_color)
+        resized.paste(fg_resized.convert("RGB"), (ox, oy), mask=fg_resized.getchannel("A"))
+
+        if debug_dir is not None:
+            aligned_mask = Image.new("L", (target_size, target_size), 0)
+            aligned_mask.paste(fg_resized.getchannel("A"), (ox, oy))
+            aligned_mask.save(debug_dir / "cleaned_fg_mask.png", format="PNG")
     else:
         side = max(rgb.width, rgb.height)
         square = Image.new("RGB", (side, side), bg_color)
@@ -294,6 +308,7 @@ def preprocess_image(
     meta: dict = {
         "original_size": [orig_w, orig_h],
         "model_input_size": [target_size, target_size],
+        "foreground_ratio_target": foreground_ratio,
     }
     if fg_ratio is not None:
         meta["foreground_ratio"] = fg_ratio
@@ -351,6 +366,23 @@ def stage_generating(image: bytes, work: Path, provider=None) -> tuple[bytes, by
     active = provider or _get_provider()
     result = active.generate(image, work, bg_color=BG_COLOR)
     return result.glb_bytes, result.obj_bytes, result.stl_bytes
+
+
+def stage_quality_report(
+    glb: bytes,
+    image: bytes | None,
+    category: str = "object",
+) -> bytes:
+    """Run evaluate_reconstruction and return JSON bytes."""
+    import json
+
+    try:
+        from evaluation.quality_benchmark import evaluate_reconstruction
+    except ImportError:
+        from worker.evaluation.quality_benchmark import evaluate_reconstruction
+
+    report = evaluate_reconstruction(glb, input_image_bytes=image, category=category)
+    return json.dumps(report, indent=2).encode("utf-8")
 
 
 def stage_confidence(vertex_count: int, observed_ratio: float = 0.65) -> bytes:
@@ -429,6 +461,144 @@ def _minimal_mock_glb() -> bytes:
     json_header = struct.pack("<II", len(json_chunk_data), 0x4E4F534A)
     bin_header = struct.pack("<II", len(bin_chunk_data), 0x004E4942)
     return header + json_header + json_chunk_data + bin_header + bin_chunk_data
+
+
+def compute_match_score(
+    glb_bytes: bytes,
+    cleaned_mask_bytes: bytes | None,
+    cleaned_rgb_bytes: bytes,
+) -> dict[str, float]:
+    """Compare front-view mesh silhouette (IoU) and mean vertex color against the cleaned input.
+
+    Note on TripoSR camera convention: TripoSR's canonical mesh coordinates depend on the
+    azimuth/elevation of its default conditioning camera (default_cond_c2w), so an exact
+    perspective match without the renderer's own view matrices is approximate. We project the
+    normalized bounding-centered mesh onto a 128x128 orthographic front view (X-Y) for
+    deterministic silhouette IoU comparison, and compare mean COLOR_0 vertex RGB against the
+    cleaned input foreground RGB.
+    """
+    import json
+    from PIL import Image
+
+    if len(glb_bytes) < 20 or glb_bytes[:4] != b"glTF":
+        return {"silhouette_iou": 0.0, "color_similarity": 0.0, "overall": 0.0}
+
+    json_len, json_type = struct.unpack_from("<II", glb_bytes, 12)
+    if json_type != 0x4E4F534A:
+        return {"silhouette_iou": 0.0, "color_similarity": 0.0, "overall": 0.0}
+    gltf = json.loads(glb_bytes[20 : 20 + json_len].decode("utf-8"))
+    bin_offset = 20 + json_len
+    if bin_offset + 8 > len(glb_bytes):
+        return {"silhouette_iou": 0.0, "color_similarity": 0.0, "overall": 0.0}
+    bin_len, bin_type = struct.unpack_from("<II", glb_bytes, bin_offset)
+    if bin_type != 0x004E4942:
+        return {"silhouette_iou": 0.0, "color_similarity": 0.0, "overall": 0.0}
+    bin_data = glb_bytes[bin_offset + 8 : bin_offset + 8 + bin_len]
+
+    accessors = gltf.get("accessors") or []
+    buffer_views = gltf.get("bufferViews") or []
+    meshes = gltf.get("meshes") or []
+    if not meshes or not meshes[0].get("primitives"):
+        return {"silhouette_iou": 0.0, "color_similarity": 0.0, "overall": 0.0}
+
+    attrs = meshes[0]["primitives"][0].get("attributes") or {}
+
+    def _read_vec3(acc_idx: int) -> list[tuple[float, float, float]]:
+        acc = accessors[acc_idx]
+        bv = buffer_views[acc["bufferView"]]
+        offset = int(bv.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
+        count = int(acc.get("count", 0))
+        stride = int(bv.get("byteStride") or 12)
+        ctype = int(acc.get("componentType", 5126))
+        pts: list[tuple[float, float, float]] = []
+        for i in range(count):
+            pos = offset + i * stride
+            if ctype == 5126 and pos + 12 <= len(bin_data):
+                pts.append(struct.unpack_from("<3f", bin_data, pos))
+            elif ctype == 5121 and pos + 3 <= len(bin_data):
+                r, g, b = struct.unpack_from("<3B", bin_data, pos)
+                pts.append((r / 255.0, g / 255.0, b / 255.0))
+            elif ctype == 5123 and pos + 6 <= len(bin_data):
+                r, g, b = struct.unpack_from("<3H", bin_data, pos)
+                pts.append((r / 65535.0, g / 65535.0, b / 65535.0))
+        return pts
+
+    verts = _read_vec3(attrs["POSITION"]) if "POSITION" in attrs else []
+    colors = _read_vec3(attrs["COLOR_0"]) if "COLOR_0" in attrs else []
+
+    grid = 128
+    mesh_sil: set[tuple[int, int]] = set()
+    if verts:
+        xs = [v[0] for v in verts]
+        ys = [v[1] for v in verts]
+        min_x, max_x = min(xs), max(xs)
+        min_y, max_y = min(ys), max(ys)
+        span = max(max_x - min_x, max_y - min_y, 1e-6)
+        cx = (min_x + max_x) * 0.5
+        cy = (min_y + max_y) * 0.5
+        target_span = grid * 0.85
+        for vx, vy, _vz in verts:
+            gx = int(round((vx - cx) / span * target_span + grid * 0.5))
+            gy = int(round((-(vy - cy)) / span * target_span + grid * 0.5))
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    px, py = gx + dx, gy + dy
+                    if 0 <= px < grid and 0 <= py < grid:
+                        mesh_sil.add((px, py))
+
+    input_sil: set[tuple[int, int]] = set()
+    fg_rgb_pixels: list[tuple[int, int, int]] = []
+    try:
+        with Image.open(io.BytesIO(cleaned_rgb_bytes)) as rgb_im:
+            rgb_small = rgb_im.convert("RGB").resize((grid, grid))
+            rgb_data = list(rgb_small.getdata())
+    except Exception:
+        return {"silhouette_iou": 0.0, "color_similarity": 0.0, "overall": 0.0}
+    if cleaned_mask_bytes:
+        with Image.open(io.BytesIO(cleaned_mask_bytes)) as mask_im:
+            mask_small = mask_im.convert("L").resize((grid, grid))
+            mask_data = list(mask_small.getdata())
+        for idx, mval in enumerate(mask_data):
+            if mval >= 128:
+                input_sil.add((idx % grid, idx // grid))
+                fg_rgb_pixels.append(rgb_data[idx])
+    else:
+        for idx, px in enumerate(rgb_data):
+            if max(abs(px[0] - 127), abs(px[1] - 127), abs(px[2] - 127)) > 8:
+                input_sil.add((idx % grid, idx // grid))
+                fg_rgb_pixels.append(px)
+
+    if mesh_sil and input_sil:
+        inter = len(mesh_sil & input_sil)
+        union = len(mesh_sil | input_sil)
+        iou = round(inter / max(1, union), 4)
+    else:
+        iou = 0.0
+
+    if colors and fg_rgb_pixels:
+        n_in = len(fg_rgb_pixels)
+        in_mean = (
+            sum(p[0] for p in fg_rgb_pixels) / n_in / 255.0,
+            sum(p[1] for p in fg_rgb_pixels) / n_in / 255.0,
+            sum(p[2] for p in fg_rgb_pixels) / n_in / 255.0,
+        )
+        n_mc = len(colors)
+        mesh_mean = (
+            sum(c[0] for c in colors) / n_mc,
+            sum(c[1] for c in colors) / n_mc,
+            sum(c[2] for c in colors) / n_mc,
+        )
+        diff = sum(abs(a - b) for a, b in zip(in_mean, mesh_mean)) / 3.0
+        color_sim = round(max(0.0, 1.0 - diff), 4)
+    else:
+        color_sim = 0.0
+
+    overall = round(0.6 * iou + 0.4 * color_sim, 4)
+    return {
+        "silhouette_iou": iou,
+        "color_similarity": color_sim,
+        "overall": overall,
+    }
 
 
 def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gpu") -> None:
@@ -517,16 +687,63 @@ def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gp
         glb = _load_checkpoint(ckpt, "model.glb")
         obj = _load_checkpoint(ckpt, "model.obj")
         stl = _load_checkpoint(ckpt, "model.stl")
+        match_score: dict[str, float] | None = None
         if not (glb and obj and stl):
             if pipeline == "gpu":
-                glb, obj, stl = stage_generating(mask, work)
+                best_of = max(1, int(os.environ.get("BEST_OF", "1")))
+                if best_of > 1:
+                    ratios = [0.80, 0.85, 0.90]
+                    candidates: list[tuple[float, dict[str, float], bytes, bytes, bytes, bytes]] = []
+                    for idx in range(best_of):
+                        ratio = ratios[idx % len(ratios)]
+                        cand_dir = work / f"cand_{idx}"
+                        cand_mask, _ = preprocess_image(
+                            image, remove_bg=True, debug_dir=cand_dir, foreground_ratio=ratio
+                        )
+                        c_glb, c_obj, c_stl = stage_generating(cand_mask, cand_dir)
+                        cleaned_fg = (
+                            (cand_dir / "cleaned_fg_mask.png").read_bytes()
+                            if (cand_dir / "cleaned_fg_mask.png").is_file()
+                            else None
+                        )
+                        c_score = compute_match_score(c_glb, cleaned_fg, cand_mask)
+                        logger.info("Job %s BEST_OF[%d] ratio=%.2f score=%s", job_id, idx, ratio, c_score)
+                        candidates.append((c_score["overall"], c_score, cand_mask, c_glb, c_obj, c_stl))
+                    candidates.sort(key=lambda item: item[0], reverse=True)
+                    _, match_score, mask, glb, obj, stl = candidates[0]
+                    _save_checkpoint(ckpt, "mask.png", mask)
+                    upload("mask.png", mask)
+                else:
+                    glb, obj, stl = stage_generating(mask, work)
+                    cleaned_fg = (
+                        (work / "cleaned_fg_mask.png").read_bytes()
+                        if (work / "cleaned_fg_mask.png").is_file()
+                        else None
+                    )
+                    match_score = compute_match_score(glb, cleaned_fg, mask)
             else:
                 glb = _minimal_mock_glb()
                 obj = b"o nexorra\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
                 stl = b"solid nexorra\nfacet normal 0 0 1\n outer loop\n  vertex 0 0 0\n  vertex 1 0 0\n  vertex 0 1 0\n endloop\nendfacet\nendsolid nexorra\n"
+                match_score = compute_match_score(glb, None, mask)
             _save_checkpoint(ckpt, "model.glb", glb)
             _save_checkpoint(ckpt, "model.obj", obj)
             _save_checkpoint(ckpt, "model.stl", stl)
+        else:
+            cleaned_fg = (
+                (work / "cleaned_fg_mask.png").read_bytes()
+                if (work / "cleaned_fg_mask.png").is_file()
+                else None
+            )
+            match_score = compute_match_score(glb, cleaned_fg, mask)
+        if match_score is not None:
+            with db.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE jobs SET outputs = COALESCE(outputs, '{}'::jsonb) || %s::jsonb, updated_at = now() WHERE id = %s",
+                        (Jsonb({"match_score": match_score}), job_id),
+                    )
+                conn.commit()
         upload("model.glb", glb)
         upload("model.obj", obj)
         upload("model.stl", stl)
@@ -540,6 +757,18 @@ def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gp
             _save_checkpoint(ckpt, "confidence.bin", blob)
         upload("confidence.bin", blob)
         finish("confidence", start)
+
+        # Quality report (non-blocking — failure does not fail the job)
+        try:
+            qr = _load_checkpoint(ckpt, "quality_report.json")
+            if qr is None:
+                label_txt = _load_checkpoint(ckpt, "label.txt")
+                category = (label_txt.decode("utf-8", errors="replace").splitlines()[0] if label_txt else "object")
+                qr = stage_quality_report(glb, image, category=category)
+                _save_checkpoint(ckpt, "quality_report.json", qr)
+            upload("quality_report.json", qr)
+        except Exception as qr_exc:
+            logger.warning("Quality report skipped: %s", qr_exc)
 
         start = timed("uploading")
         peak = None

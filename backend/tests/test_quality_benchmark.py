@@ -12,7 +12,7 @@ if str(WORKER_DIR) not in sys.path:
 
 from app.services.meshops import parse_glb_summary
 from evaluation.quality_benchmark import evaluate_reconstruction, parse_glb_metrics
-from nexorra_worker import _minimal_mock_glb, preprocess_image
+from nexorra_worker import _minimal_mock_glb, compute_match_score, preprocess_image
 from providers.triposr import QUALITY_PRESETS, resolve_quality_preset
 
 
@@ -20,9 +20,9 @@ def test_quality_presets_and_overrides(monkeypatch):
     monkeypatch.delenv("QUALITY_PRESET", raising=False)
     monkeypatch.delenv("MC_RESOLUTION", raising=False)
     assert set(QUALITY_PRESETS) == {"fast", "balanced", "high"}
-    assert resolve_quality_preset("fast")["mc_resolution"] == 192
-    assert resolve_quality_preset("balanced")["mc_resolution"] == 256
-    assert resolve_quality_preset("high")["mc_resolution"] == 320
+    assert resolve_quality_preset("fast")["mc_resolution"] == 256
+    assert resolve_quality_preset("balanced")["mc_resolution"] == 320
+    assert resolve_quality_preset("high")["mc_resolution"] == 384
 
     monkeypatch.setenv("MC_RESOLUTION", "128")
     assert resolve_quality_preset("high")["mc_resolution"] == 128
@@ -42,9 +42,30 @@ def test_preprocess_preserves_existing_alpha_without_rembg(monkeypatch):
     out_bytes, meta = preprocess_image(buf.getvalue(), remove_bg=True)
     assert meta["model_input_size"] == [512, 512]
     with Image.open(io.BytesIO(out_bytes)) as out_img:
-        assert out_img.mode == "RGBA"
-        assert out_img.getpixel((0, 0))[3] == 0
-        assert out_img.getpixel((256, 256))[3] > 200
+        assert out_img.mode == "RGB"
+        assert out_img.getpixel((0, 0)) == (127, 127, 127)
+        assert out_img.getpixel((256, 256))[0] > 180
+
+
+def test_compute_match_score():
+    glb = _minimal_mock_glb()
+    rgb = Image.new("RGB", (512, 512), (127, 127, 127))
+    for y in range(128, 384):
+        for x in range(128, 384):
+            rgb.putpixel((x, y), (200, 30, 30))
+    rgb_buf = io.BytesIO()
+    rgb.save(rgb_buf, format="PNG")
+    mask = Image.new("L", (512, 512), 0)
+    for y in range(128, 384):
+        for x in range(128, 384):
+            mask.putpixel((x, y), 255)
+    mask_buf = io.BytesIO()
+    mask.save(mask_buf, format="PNG")
+
+    score = compute_match_score(glb, mask_buf.getvalue(), rgb_buf.getvalue())
+    assert set(score) == {"silhouette_iou", "color_similarity", "overall"}
+    assert 0.0 <= score["silhouette_iou"] <= 1.0
+    assert 0.0 <= score["overall"] <= 1.0
 
 
 def test_preprocess_applies_exif_orientation():

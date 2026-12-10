@@ -19,6 +19,25 @@ export interface ViewerMeshStats {
   boundingSize: [number, number, number];
 }
 
+export interface QualityReport {
+  category: string;
+  metrics: {
+    vertex_count: number;
+    triangle_count: number;
+    has_textures: boolean;
+    has_vertex_colors: boolean;
+    connected_components?: number;
+    normal_consistency?: number;
+    bounding_size: [number, number, number];
+    input_mean_fg_rgb?: [number, number, number];
+    texture_available?: boolean;
+  };
+  passed: string[];
+  warnings: string[];
+  failed: string[];
+  limitations: string[];
+}
+
 interface StoredMatMeta {
   origMap: THREE.Texture | null;
   origColor: THREE.Color;
@@ -282,6 +301,7 @@ export function ModelViewer({
   rotation = [0, 0, 0],
   resetSignal = 0,
   onMeshStats,
+  qualityReport,
 }: {
   glbData?: ArrayBuffer | null;
   material: Material;
@@ -291,6 +311,7 @@ export function ModelViewer({
   rotation?: [number, number, number];
   resetSignal?: number;
   onMeshStats?: (stats: ViewerMeshStats) => void;
+  qualityReport?: QualityReport | null;
 }) {
   const { resolvedTheme } = useTheme();
   const viewerBg = resolvedTheme === "dark" ? "#0e0e12" : "#eef2f6";
@@ -332,6 +353,12 @@ export function ModelViewer({
           className="absolute inset-0 flex items-center justify-center bg-bg/85 p-6 text-center text-sm text-danger"
         >
           {loadError}
+        </div>
+      ) : null}
+      {qualityReport && qualityReport.failed.length > 0 ? (
+        <div className="absolute bottom-2 left-2 right-2 rounded-md bg-danger/90 px-3 py-2 text-xs text-white">
+          <span className="font-semibold">Reconstruction issues: </span>
+          {qualityReport.failed.join(" · ")}
         </div>
       ) : null}
     </div>

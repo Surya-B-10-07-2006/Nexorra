@@ -2,7 +2,7 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { Shell, useReady, useStudio } from "@/components/chrome";
 import { apiBaseUrl, apiFetch, apiToken, downloadServerExport, lastGpu } from "@/lib/api";
-import { pollJobUntilDone, resolveActiveJobId, type JobPollView } from "@/lib/gpu-flow";
+import { pollJobUntilDone, resolveActiveJobId, type JobPollView, type MatchScore } from "@/lib/gpu-flow";
 import {
   currentUser,
   exportCheck,
@@ -13,7 +13,7 @@ import {
   type Material,
 } from "@/lib/studio";
 
-import type { RenderMode, ViewerMeshStats } from "@/components/viewer";
+import type { RenderMode, ViewerMeshStats, QualityReport } from "@/components/viewer";
 
 const ModelViewer = lazy(() => import("@/components/viewer").then((m) => ({ default: m.ModelViewer })));
 const ProcessingStudio = lazy(() =>
@@ -49,6 +49,8 @@ function ModelPage() {
   const [rotation, setRotation] = useState<[number, number, number]>([0, 0, 0]);
   const [resetSignal, setResetSignal] = useState<number>(0);
   const [meshStats, setMeshStats] = useState<ViewerMeshStats | null>(null);
+  const [matchScore, setMatchScore] = useState<MatchScore | null>(null);
+  const [qualityReport, setQualityReport] = useState<QualityReport | null>(null);
   const mat = material ?? version?.material ?? { tint: "#d6d3d1", roughness: 0.55, metalness: 0.08 };
   const format: ExportFormat = user?.exportFormat ?? "glb";
   const checks = exportCheck(format, user?.units ?? "cm");
@@ -86,6 +88,16 @@ function ModelPage() {
         setConfidenceData(parsedConfidence);
         setJobStatus("Reconstructed GLB loaded");
       }
+      // Fetch quality report (non-blocking)
+      try {
+        const qrRes = await fetch(`${apiBaseUrl()}/assets/${activeAssetId}/quality-report`, { headers });
+        if (qrRes.ok) {
+          const qrJson = await qrRes.json() as QualityReport;
+          if (!cancelled) setQualityReport(qrJson);
+        }
+      } catch {
+        // quality report is optional
+      }
     }
 
     const startedAt = Date.now();
@@ -108,6 +120,9 @@ function ModelPage() {
             setLivePercent(view.percent);
             setLiveState(view.status);
             setElapsedMs(Date.now() - startedAt);
+            if (view.match_score) {
+              setMatchScore(view.match_score);
+            }
           }
           return view;
         },
@@ -171,6 +186,7 @@ function ModelPage() {
                   rotation={rotation}
                   resetSignal={resetSignal}
                   onMeshStats={setMeshStats}
+                  qualityReport={qualityReport}
                 />
               </Suspense>
             ) : (
@@ -257,6 +273,33 @@ function ModelPage() {
                     <p>
                       Bounds: {meshStats.boundingSize[0]} × {meshStats.boundingSize[1]} × {meshStats.boundingSize[2]}
                     </p>
+                  </div>
+                ) : null}
+                {matchScore ? (
+                  <div className="rounded-lg bg-surface-2/70 p-2.5 text-xs text-muted">
+                    <p className="font-semibold text-fg">Match to photo</p>
+                    <p>Overall: {Math.round(matchScore.overall * 100)}%</p>
+                    <p>
+                      Silhouette IoU: {Math.round(matchScore.silhouette_iou * 100)}% · Color:{" "}
+                      {Math.round(matchScore.color_similarity * 100)}%
+                    </p>
+                  </div>
+                ) : null}
+                {qualityReport ? (
+                  <div className="rounded-lg bg-surface-2/70 p-2.5 text-xs text-muted space-y-1">
+                    <p className="font-semibold text-fg">Quality report · {qualityReport.category}</p>
+                    {qualityReport.failed.map((f) => (
+                      <p key={f} className="text-danger">✗ {f}</p>
+                    ))}
+                    {qualityReport.warnings.map((w) => (
+                      <p key={w} className="text-warn">⚠ {w}</p>
+                    ))}
+                    {qualityReport.passed.map((p) => (
+                      <p key={p} className="text-primary">✓ {p}</p>
+                    ))}
+                    {qualityReport.limitations.map((l) => (
+                      <p key={l} className="text-muted italic">{l}</p>
+                    ))}
                   </div>
                 ) : null}
               </div>

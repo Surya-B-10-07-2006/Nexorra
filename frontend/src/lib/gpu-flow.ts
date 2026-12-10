@@ -15,11 +15,18 @@ export function shouldRenderBrowserEstimate(glbData: ArrayBuffer | null | undefi
   return !glbData && hasMesh;
 }
 
+export interface MatchScore {
+  silhouette_iou: number;
+  color_similarity: number;
+  overall: number;
+}
+
 export interface JobPollView {
   status: string;
   stage: string;
   percent: number;
   error?: string;
+  match_score?: MatchScore | null;
 }
 
 export const POLL_FAST_WINDOW_MS = 60_000;
@@ -115,4 +122,58 @@ export function mapJobToStudioStageIndex(stage: string, percent: number): number
 export function estimateRemainingMs(elapsedMs: number, percent: number): number | null {
   if (elapsedMs < 2000 || percent <= 5 || percent >= 100) return null;
   return Math.round((elapsedMs * (100 - percent)) / percent);
+}
+
+export interface ScorableAsset {
+  name: string;
+  width: number;
+  height: number;
+  scores: {
+    blur: number;
+    lighting: number;
+    glare: number;
+    resolution: number;
+    framing: number;
+    total: number;
+  };
+}
+
+export function scoreAssetForReconstruction(asset: ScorableAsset): number {
+  const s = asset.scores;
+  return s.total || Math.round((s.blur + s.lighting + s.glare + s.resolution + s.framing) / 5);
+}
+
+export function pickBestAsset<T extends ScorableAsset>(assets: T[]): { asset: T; index: number } | null {
+  if (!assets.length) return null;
+  let bestIdx = 0;
+  let bestScore = scoreAssetForReconstruction(assets[0]);
+  for (let i = 1; i < assets.length; i++) {
+    const score = scoreAssetForReconstruction(assets[i]);
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+  return { asset: assets[bestIdx], index: bestIdx };
+}
+
+export function collectInputWarnings(asset: ScorableAsset): string[] {
+  const warnings: string[] = [];
+  const s = asset.scores;
+  if (Math.min(asset.width, asset.height) < 512) {
+    warnings.push(`Low resolution (${asset.width}×${asset.height})`);
+  }
+  if (s.glare < 55) {
+    warnings.push("Strong glare detected");
+  }
+  if (s.framing < 55) {
+    warnings.push("Several objects or off-center framing");
+  }
+  if (s.lighting < 55) {
+    warnings.push("Busy background or uneven lighting");
+  }
+  if (warnings.length > 0) {
+    warnings.push("Use one centered object on a plain background with even light.");
+  }
+  return warnings;
 }

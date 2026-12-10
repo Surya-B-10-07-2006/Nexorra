@@ -3,11 +3,13 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  collectInputWarnings,
   estimateRemainingMs,
   formatElapsed,
   formatGlbLoadError,
   gpuModelUrl,
   mapJobToStudioStageIndex,
+  pickBestAsset,
   POLL_FAST_INTERVAL_MS,
   POLL_MAX_DURATION_MS,
   POLL_SLOW_INTERVAL_MS,
@@ -175,5 +177,41 @@ describe("processing studio mapping & ETA", () => {
     assert.equal(estimateRemainingMs(10_000, 5), null);
     assert.equal(estimateRemainingMs(10_000, 100), null);
     assert.equal(estimateRemainingMs(10_000, 50), 10_000);
+  });
+});
+
+describe("best input selection & input warnings", () => {
+  it("picks the highest-scoring photo when a project has several photos", () => {
+    const picked = pickBestAsset([
+      {
+        name: "blurry.jpg",
+        width: 300,
+        height: 300,
+        scores: { blur: 35, lighting: 50, glare: 40, resolution: 40, framing: 45, total: 42 },
+      },
+      {
+        name: "sharp.png",
+        width: 1024,
+        height: 1024,
+        scores: { blur: 90, lighting: 85, glare: 88, resolution: 95, framing: 85, total: 89 },
+      },
+    ]);
+    assert.ok(picked);
+    assert.equal(picked.index, 1);
+    assert.equal(picked.asset.name, "sharp.png");
+  });
+
+  it("warns on low resolution, glare, framing/several objects, and busy background", () => {
+    const warnings = collectInputWarnings({
+      name: "bad.jpg",
+      width: 320,
+      height: 240,
+      scores: { blur: 60, lighting: 40, glare: 45, resolution: 30, framing: 40, total: 43 },
+    });
+    assert.ok(warnings.some((w) => w.includes("Low resolution")));
+    assert.ok(warnings.some((w) => w.includes("glare")));
+    assert.ok(warnings.some((w) => w.includes("Several objects")));
+    assert.ok(warnings.some((w) => w.includes("Busy background")));
+    assert.ok(warnings.some((w) => w.includes("Use one centered object on a plain background with even light.")));
   });
 });

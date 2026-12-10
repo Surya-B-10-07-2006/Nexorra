@@ -229,4 +229,5 @@ def public_job(job: dict | None) -> dict | None:
         "percent": job.get("percent", 0),
         "error": job.get("error"),
         "retries": job.get("attempts", 0),
+        "match_score": (job.get("outputs") or {}).get("match_score"),
     }

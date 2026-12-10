@@ -14,7 +14,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Shell, useReady, useStudio } from "@/components/chrome";
 import { apiFetch, apiToken, dataUrlToBlob, rememberGpu } from "@/lib/api";
-import { gpuModelUrl } from "@/lib/gpu-flow";
+import { gpuModelUrl, pickBestAsset } from "@/lib/gpu-flow";
 import {
   allJobs,
   allVersions,
@@ -177,7 +177,8 @@ function Dashboard() {
           const uploaded = (await apiFetch(`/projects/${created.id}/assets`, { method: "POST", body })) as {
             assets: { id: string }[];
           };
-          const assetId = uploaded.assets[0]?.id;
+          const bestIdx = pickBestAsset(savedAssets)?.index ?? 0;
+          const assetId = uploaded.assets[bestIdx]?.id ?? uploaded.assets[0]?.id;
           if (assetId) {
             const queued = (await apiFetch(`/assets/${assetId}/generate`, { method: "POST" })) as { job_id: string };
             rememberGpu(assetId, queued.job_id);

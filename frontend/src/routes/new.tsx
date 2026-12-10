@@ -2,6 +2,7 @@ import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { Shell, useReady, useStudio } from "@/components/chrome";
 import { apiFetch, apiBaseUrl, apiToken, dataUrlToBlob, rememberGpu } from "@/lib/api";
+import { collectInputWarnings, pickBestAsset } from "@/lib/gpu-flow";
 import {
   analyzeFiles,
   attachAssets,
@@ -104,7 +105,12 @@ function NewPage() {
       const uploaded = (await apiFetch(`/projects/${created.id}/assets`, { method: "POST", body })) as {
         assets: { id: string }[];
       };
-      const id = uploaded.assets[0]?.id;
+      const bestSelection = pickBestAsset(assets);
+      const selectedIdx = bestSelection?.index ?? 0;
+      if (bestSelection && assets.length > 1) {
+        setGpuNote(`Using best photo: ${bestSelection.asset.name} (score ${bestSelection.asset.scores.total})`);
+      }
+      const id = uploaded.assets[selectedIdx]?.id ?? uploaded.assets[0]?.id;
       if (!id) throw new Error("The API did not return an asset id.");
       assetId = id;
     } catch (e) {
@@ -185,10 +191,19 @@ function NewPage() {
                     Blur {a.scores.blur} · Light {a.scores.lighting} · Glare {a.scores.glare} · Frame {a.scores.framing}
                   </p>
                   <p className="mt-1 text-sm text-muted">{a.scores.tips[0]}</p>
+                  {collectInputWarnings(a).length > 0 ? (
+                    <p className="mt-1 text-xs text-warn">{collectInputWarnings(a).join(" · ")}</p>
+                  ) : null}
                 </div>
               </article>
             ))}
           </div>
+          {assets.length > 1 && pickBestAsset(assets) ? (
+            <p className="text-sm text-primary">
+              Best photo selected for TripoSR: <strong>{pickBestAsset(assets)!.asset.name}</strong> (score{" "}
+              {pickBestAsset(assets)!.asset.scores.total})
+            </p>
+          ) : null}
           {assets.length > 0 ? (
             <div className="glass p-4">
               <p className="text-sm text-muted">
