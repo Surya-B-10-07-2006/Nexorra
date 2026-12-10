@@ -316,3 +316,52 @@ def test_mock_pipeline_requires_env_flag(monkeypatch, tmp_path):
         run_job(None, {"id": "j1", "asset_id": "a1"}, b"", lambda *_: None, tmp_path, pipeline="mock")
     with pytest.raises(RuntimeError, match="NEXORRA_ALLOW_MOCK=1"):
         poll_forever(None, "w1", "http://127.0.0.1:8000", "tok", pipeline="mock", once=True)
+
+
+def test_blender_stage_order_and_fallbacks(monkeypatch, tmp_path):
+    import subprocess
+    from app.services.job_state import STAGES
+    from postprocess.blender_stage import run_blender_postprocess
+
+    # Stage order: postprocessing sits between generating and confidence
+    assert STAGES.index("generating") < STAGES.index("postprocessing") < STAGES.index("confidence")
+
+    glb = tmp_path / "model.glb"
+    glb.write_bytes(_minimal_mock_glb())
+
+    # Disabled via env
+    monkeypatch.setenv("BLENDER_POSTPROCESS", "0")
+    assert run_blender_postprocess(tmp_path, glb) is None
+
+    # Auto mode skips cleanly when neither bpy nor blender binary exists
+    monkeypatch.setenv("BLENDER_POSTPROCESS", "auto")
+    monkeypatch.setattr("postprocess.blender_stage._try_import_bpy", lambda: None)
+    monkeypatch.setattr("postprocess.blender_stage._find_blender_bin", lambda: None)
+    assert run_blender_postprocess(tmp_path, glb) is None
+
+    # Subprocess error falls back cleanly without raising
+    monkeypatch.setattr("postprocess.blender_stage._find_blender_bin", lambda: "blender")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, "", "boom"),
+    )
+    assert run_blender_postprocess(tmp_path, glb) is None
+
+    # Subprocess timeout falls back cleanly without raising
+    def _raise_timeout(*a, **kw):
+        raise subprocess.TimeoutExpired(a[0], 120)
+
+    monkeypatch.setattr(subprocess, "run", _raise_timeout)
+    assert run_blender_postprocess(tmp_path, glb) is None
+
+
+def test_blender_integration_if_available(tmp_path):
+    from postprocess.blender_stage import _find_blender_bin, _try_import_bpy, run_blender_postprocess
+
+    if _try_import_bpy() is None and _find_blender_bin() is None:
+        pytest.skip("Blender (bpy or blender binary) not installed")
+    glb = tmp_path / "model.glb"
+    glb.write_bytes(_minimal_mock_glb())
+    res = run_blender_postprocess(tmp_path, glb)
+    assert res is not None and res.get("ok") is True

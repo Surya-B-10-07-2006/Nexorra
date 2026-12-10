@@ -28,6 +28,8 @@ export function buildContentSecurityPolicy(viteApiUrl?: string): string {
     "https://cdn.hashnode.com",
     "https://openclip.app",
     "https://avatars.githubusercontent.com",
+    "https://cdn.jsdelivr.net",
+    "https://i.pinimg.com",
     "https://miro.medium.com",
   ];
   return [

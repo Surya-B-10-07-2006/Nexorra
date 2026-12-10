@@ -136,7 +136,43 @@ try:
     except Exception:
         _ctx = moderngl.create_standalone_context(backend="egl")
     _ctx.release()
-    print("UV texture baking: AVAILABLE (xatlas + moderngl GL context OK)")
+    print("UV texture baking: AVAILABLE (xatlas + moderngl GL context OK)" if "UV texture baking" else "")
+except Exception:
+    pass
+"""
+)
+
+# ── Cell 4b ── Optional Blender (bpy) post-processing setup ───────────────────
+code(
+    """\
+import os, shutil, subprocess, sys
+
+_blender_mode = "disabled"
+try:
+    import bpy  # noqa: F401
+    _blender_mode = "in-process bpy"
+except Exception:
+    try:
+        subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "bpy"], check=True)
+        import bpy  # noqa: F401
+        _blender_mode = "in-process bpy (pip)"
+    except Exception:
+        _b_bin = os.environ.get("BLENDER_BIN") or shutil.which("blender")
+        if not _b_bin:
+            _b_dir = "/content/blender-4.2.3-linux-x64"
+            if not os.path.isfile(f"{_b_dir}/blender"):
+                subprocess.run([
+                    "bash", "-c",
+                    "curl -fsSL https://download.blender.org/release/Blender4.2/blender-4.2.3-linux-x64.tar.xz -o /tmp/blender.tar.xz && "
+                    "tar -xf /tmp/blender.tar.xz -C /content && rm -f /tmp/blender.tar.xz"
+                ], check=False)
+            if os.path.isfile(f"{_b_dir}/blender"):
+                _b_bin = f"{_b_dir}/blender"
+                os.environ["BLENDER_BIN"] = _b_bin
+        if _b_bin:
+            _blender_mode = f"subprocess ({_b_bin})"
+
+print(f"Blender post-processing mode: {_blender_mode}")
 except Exception as _bake_exc:
     print(f"UV texture baking: UNAVAILABLE ({_bake_exc}) — will fall back to vertex colors")
 """

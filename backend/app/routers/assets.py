@@ -135,6 +135,8 @@ def _file(request: Request, asset_id: str, filename: str) -> Response:
         "mask.png": "image/png",
         "confidence.bin": "application/octet-stream",
         "quality_report.json": "application/json",
+        "preview.png": "image/png",
+        "mesh_stats.json": "application/json",
     }[filename]
     return Response(content=data, media_type=media)
 
@@ -190,7 +192,16 @@ def export_check(asset_id: str, request: Request):
         if profile:
             units = profile.get("units", "cm")
     text = obj.decode("utf-8", errors="replace") if obj else None
-    return {"checks": export_checks(text, stl, units)}
+    raw_stats = storage.get(output_key(aid, "mesh_stats.json"))
+    mesh_stats = None
+    if raw_stats:
+        try:
+            import json
+
+            mesh_stats = json.loads(raw_stats.decode("utf-8"))
+        except Exception:
+            mesh_stats = None
+    return {"checks": export_checks(text, stl, units, mesh_stats=mesh_stats)}
 
 
 @router.post("/assets/{asset_id}/versions")
