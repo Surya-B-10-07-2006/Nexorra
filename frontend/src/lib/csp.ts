@@ -18,12 +18,25 @@ export function buildContentSecurityPolicy(viteApiUrl?: string): string {
       // Ignore malformed VITE_API_URL
     }
   }
+  const imgSources = [
+    "'self'",
+    "data:",
+    "blob:",
+    "https://thumb.wikimedia.org",
+    "https://ph-files.imgix.net",
+    "https://encrypted-tbn0.gstatic.com",
+    "https://cdn.hashnode.com",
+    "https://openclip.app",
+    "https://images.icon-icons.com",
+    "https://images.seeklogo.com",
+    "https://miro.medium.com",
+  ];
   return [
     "default-src 'self'",
     "script-src 'self' 'unsafe-inline' https://grok.com",
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "font-src 'self' https://fonts.gstatic.com",
-    "img-src 'self' data: blob:",
+    `img-src ${imgSources.join(" ")}`,
     "worker-src 'self' blob:",
     `connect-src ${connectSources.join(" ")}`,
   ].join("; ") + ";";

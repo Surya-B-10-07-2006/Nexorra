@@ -21,16 +21,75 @@ import { currentUser, jobOf, myProjects, projectAssets } from "@/lib/studio";
 
 const Hero3DScene = lazy(() => import("@/components/hero-3d").then((m) => ({ default: m.Hero3DScene })));
 
-const TECH_LOGOS = [
-  { name: "React 19", role: "Studio UI", src: "/tech/react.png", alt: "React 19 logo" },
-  { name: "Three.js", role: "Interactive 3D Viewer", src: "/tech/threejs.png", alt: "Three.js logo" },
-  { name: "TanStack", role: "Type-Safe Router", src: "/tech/tanstack.png", alt: "TanStack logo" },
-  { name: "Tailwind CSS", role: "Design System", src: "/tech/tailwind.png", alt: "Tailwind CSS logo" },
-  { name: "Supabase", role: "Auth, Postgres & Storage", src: "/tech/supabase.png", alt: "Supabase logo" },
-  { name: "FastAPI", role: "REST API & Job Queue", src: "/tech/fastapi.png", alt: "FastAPI logo" },
-  { name: "TripoSR", role: "3D Reconstruction", src: "/tech/triposr.png", alt: "TripoSR logo" },
-  { name: "OpenCLIP", role: "Label & Alignment", src: "/tech/openclip.png", alt: "OpenCLIP logo" },
-] as const;
+const TECH_LOGOS: ReadonlyArray<{ name: string; url: string }> = [
+  {
+    name: "Three.js",
+    url: "https://thumb.wikimedia.org/wikipedia/commons/thumb/3/3f/Three.js_Icon.svg/500px-Three.js_Icon.svg.png?utm_source=en.wikipedia.org&utm_campaign=parser&utm_content=thumbnail",
+  },
+  {
+    name: "React 19",
+    url: "https://thumb.wikimedia.org/wikipedia/commons/thumb/3/30/React_Logo_SVG.svg/330px-React_Logo_SVG.svg.png?utm_source=en.wikipedia.org&utm_campaign=parser&utm_content=thumbnail",
+  },
+  {
+    name: "Supabase",
+    url: "https://ph-files.imgix.net/8dff2ac5-c4f0-4b02-9055-a2a0019f139c.jpeg?auto=format",
+  },
+  {
+    name: "Tailwind CSS",
+    url: "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcSqBp0E90wUQe3uAh3-7RXSKRt0AeWYS4xXjqQf2AKAP808_xJA1KtQOvkb&s=10",
+  },
+  {
+    name: "FastAPI",
+    url: "https://cdn.hashnode.com/res/hashnode/image/upload/v1712084815151/dd22a683-6a3c-421f-969a-d87354887e4e.jpeg",
+  },
+  {
+    name: "TripoSR",
+    url: "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcRDnt99xwPJIZB60aG7qSmm-TYvp5kILp7enBqPF9TM_4exl-F19IAukwg&s=10",
+  },
+  {
+    name: "OpenCLIP",
+    url: "https://openclip.app/favicon/web-app-manifest-512x512.png",
+  },
+  {
+    name: "Python",
+    url: "https://cdn.hashnode.com/res/hashnode/image/upload/v1737547325835/8a2b31e2-4f1b-4c48-bba0-838516ece276.png",
+  },
+  {
+    name: "PostgreSQL",
+    url: "https://images.icon-icons.com/2415/PNG/512/postgresql_plain_wordmark_logo_icon_146390.png",
+  },
+  {
+    name: "ngrok",
+    url: "https://images.seeklogo.com/logo-png/65/2/ngrok-logo-png_seeklogo-653273.png",
+  },
+  {
+    name: "Kaggle GPU",
+    url: "https://miro.medium.com/1*JSbnt_mxpFfkGtNtGbR40g.png",
+  },
+];
+
+function TechLogoTile({ name, url, isDuplicate = false }: { name: string; url: string; isDuplicate?: boolean }) {
+  const [failed, setFailed] = useState(false);
+  return (
+    <div
+      aria-hidden={isDuplicate}
+      className="flex h-[72px] w-[140px] shrink-0 items-center justify-center rounded-xl border border-border bg-white px-3 py-2 shadow-xs transition-colors hover:border-primary/40 dark:bg-slate-100"
+    >
+      {failed ? (
+        <span className="text-center text-xs font-semibold text-slate-800">{name}</span>
+      ) : (
+        <img
+          src={url}
+          alt={isDuplicate ? "" : `${name} logo`}
+          referrerPolicy="no-referrer"
+          decoding="async"
+          onError={() => setFailed(true)}
+          className="max-h-12 max-w-full object-contain"
+        />
+      )}
+    </div>
+  );
+}
 
 export const Route = createFileRoute("/")({ component: Home });
 
@@ -387,20 +446,13 @@ function Home() {
 
             <div className="tech-marquee mt-8" aria-label="Open tools powering Nexorra">
               <div className="tech-marquee-track">
-                {[...TECH_LOGOS, ...TECH_LOGOS].map(({ name, role, src, alt }, idx) => (
-                  <div
+                {[...TECH_LOGOS, ...TECH_LOGOS].map(({ name, url }, idx) => (
+                  <TechLogoTile
                     key={`${name}-${idx}`}
-                    aria-hidden={idx >= TECH_LOGOS.length}
-                    className="flex shrink-0 items-center gap-3 rounded-xl border border-border bg-surface/90 px-4 py-3 shadow-xs transition-colors hover:border-primary/40"
-                  >
-                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-white p-1.5 shadow-2xs">
-                      <img src={src} alt={idx < TECH_LOGOS.length ? alt : ""} className="h-7 w-7 object-contain" />
-                    </div>
-                    <div className="min-w-0">
-                      <p className="font-display text-sm font-semibold text-fg whitespace-nowrap">{name}</p>
-                      <p className="text-xs text-muted whitespace-nowrap">{role}</p>
-                    </div>
-                  </div>
+                    name={name}
+                    url={url}
+                    isDuplicate={idx >= TECH_LOGOS.length}
+                  />
                 ))}
               </div>
             </div>

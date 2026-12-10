@@ -367,19 +367,33 @@ describe("footer, public routes, and tech logos", () => {
     }
   });
 
-  it("all 8 tech logo images exist in public/tech/", () => {
-    for (const logo of [
-      "react.png",
-      "threejs.png",
-      "tanstack.png",
-      "tailwind.png",
-      "supabase.png",
-      "fastapi.png",
-      "triposr.png",
-      "openclip.png",
-    ]) {
-      const buf = readFileSync(join(process.cwd(), "public/tech", logo));
-      assert.ok(buf.length > 100, `${logo} should be a non-empty image`);
+  it("renders 11 remote tech logos per copy with alt text and no local paths", () => {
+    const indexSrc = readFileSync(join(process.cwd(), "src/routes/index.tsx"), "utf8");
+    const match = indexSrc.match(/const TECH_LOGOS[^=]*=\s*\[([\s\S]*?)\];/);
+    assert.ok(match, "TECH_LOGOS array should exist in index.tsx");
+    const block = match[1];
+    const urls = [...block.matchAll(/url:\s*"([^"]+)"/g)].map((m) => m[1]);
+    const names = [...block.matchAll(/name:\s*"([^"]+)"/g)].map((m) => m[1]);
+    assert.equal(names.length, 11);
+    assert.equal(urls.length, 11);
+    assert.deepEqual(names, [
+      "Three.js",
+      "React 19",
+      "Supabase",
+      "Tailwind CSS",
+      "FastAPI",
+      "TripoSR",
+      "OpenCLIP",
+      "Python",
+      "PostgreSQL",
+      "ngrok",
+      "Kaggle GPU",
+    ]);
+    for (const url of urls) {
+      assert.ok(url.startsWith("https://"), `Expected remote https URL, got ${url}`);
+      assert.equal(url.includes("/tech/"), false);
     }
+    assert.ok(indexSrc.includes("[...TECH_LOGOS, ...TECH_LOGOS]"));
+    assert.ok(indexSrc.includes("`${name} logo`"));
   });
 });

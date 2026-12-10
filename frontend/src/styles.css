@@ -150,7 +150,7 @@
   display: flex;
   width: max-content;
   gap: 1rem;
-  animation: tech-marquee-scroll 30s linear infinite;
+  animation: tech-marquee-scroll 35s linear infinite;
 }
 .tech-marquee:hover .tech-marquee-track,
 .tech-marquee:focus-within .tech-marquee-track {
