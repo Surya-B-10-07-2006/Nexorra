@@ -1,124 +1,210 @@
 # Nexorra
 
-Nexorra is a 3D asset generation studio and pipeline that turns prompts and reference images into 3D meshes. It pairs a React/Three.js Studio (`frontend/`) with a FastAPI backend (`backend/`) and an asynchronous GPU worker (`worker/`).
+Nexorra is a 3D asset generation studio that turns a single object photo into an interactive, exportable 3D mesh. It pairs a React 19 / Three.js Studio (`frontend/`) with a FastAPI backend (`backend/`), Supabase (Postgres, Auth, Storage, Realtime), and an asynchronous GPU worker (`worker/`) running TripoSR.
+
+## Features & Limitations
+
+### Features
+- **Photo upload & quality scoring:** Upload JPEG, PNG, or WebP photos (up to 25 MB). Backend and frontend score blur, lighting, glare, resolution, and framing, and warn on busy backgrounds or low resolution.
+- **Automated GPU pipeline:** `rembg` background removal, OpenCLIP category classification (category-aware framing for products vs. figurines/characters), TripoSR 3D reconstruction, 1024 px UV texture baking (`xatlas` + `moderngl`, with vertex-color fallback), and LOD decimation (`model_med.glb`, `model_low.glb`).
+- **Live job tracking:** Supabase Realtime (`public.jobs`) with automatic 2s–4s polling fallback.
+- **Interactive 3D viewer:** Orbit/pan/zoom, textured/solid/wireframe modes, material tuning, per-vertex confidence overlay (`seen` vs. `inferred`), and export checks (watertightness, manifold edges, triangle budgets for Unity/Unreal).
+- **Exports & history:** Download `model.glb`, `model.obj`, and `model.stl`, manage projects in History, and delete projects/assets with full storage cleanup.
+
+### Limitations
+- **Single-photo input:** Occluded sides (such as the back of an object or deep interior cavities) are AI-inferred rather than directly observed.
+- **No real-world scale:** Reconstructed meshes use normalized coordinates; measure the physical object before 3D printing or AR placement.
+- **GPU dependency:** Real reconstruction requires an active GPU worker (`TripoSR` / `rembg` / `OpenCLIP`). The local mock pipeline is gated behind `NEXORRA_ALLOW_MOCK=1` for tests and CI only.
+
+---
 
 ## Architecture
 
-```
-Studio (frontend/) ──► API (backend/) ──► Supabase Postgres ◄── GPU worker (worker/)
-        │                     ▲                  │                        │
-        └── Supabase Auth ────┘          Supabase Storage                 │
-                                         ▲                                │
-                                         └────────── API tunnel ──────────┘
+```mermaid
+flowchart LR
+    U["Browser Studio<br/>(React 19 + Three.js)"] -->|Auth + Realtime| SB_AUTH["Supabase<br/>(Auth, Postgres, Storage)"]
+    U -->|REST API| API["FastAPI Backend<br/>(Port 8000)"]
+    API -->|SQL / RLS| SB_AUTH
+    W["GPU Worker<br/>(Kaggle / Colab)"] -->|Claim / Heartbeat via DATABASE_URL| SB_AUTH
+    W -->|Fetch input & upload outputs<br/>via ngrok http 8000| API
+    API -->|GLB / LODs / Confidence / Exports| U
 ```
 
-## Project Structure
+---
+
+## Tech Stack
+
+| Layer | Technology | Purpose |
+| :--- | :--- | :--- |
+| Frontend | React 19, TanStack Start/Router, Tailwind CSS v4, Three.js | Studio UI, routing, interactive GLB viewer |
+| Backend | FastAPI, Python 3.10–3.12, psycopg3, PyJWT | Authenticated REST API, job queue, mesh checks |
+| Data & Auth | Supabase (Postgres, Auth, Storage, Realtime) | User accounts, RLS tables, private buckets, live job updates |
+| GPU Worker | PyTorch, TripoSR, rembg, OpenCLIP, trimesh, xatlas, moderngl, fast-simplification | Segmentation, labeling, 3D mesh, UV baking, LODs, confidence |
+| Tunnel | ngrok (`http 8000`) | Exposes local FastAPI backend to Kaggle/Colab GPU worker |
+
+---
+
+## Folder Structure
 
 ```text
 Nexorra/
+├── .github/workflows/ci.yml   # GitHub Actions CI (frontend tests/typecheck + backend pytest)
+├── .env.example               # Template for required environment variables (no secrets)
+├── package.json               # Root concurrently dev scripts
 ├── frontend/                  # TanStack Start + React 19 + Three.js Studio
-│   ├── src/
-│   │   ├── components/        # 3D GLB viewer (viewer.tsx), layout chrome, auth UI
-│   │   ├── lib/               # API client, CSP builder, GPU polling helpers, studio state
-│   │   └── routes/            # /, /dashboard, /new, /model, /history, /settings, /login
-│   └── package.json
-├── backend/                   # FastAPI API + Postgres job queue + Supabase/local storage
-│   ├── app/
-│   │   ├── routers/           # /projects, /assets, /jobs, /api/internal, /auth
-│   │   └── services/          # job_queue, storage, auth, meshops, scoring, limits
-│   ├── migrations/            # Postgres schema & Supabase RLS migrations
-│   └── tests/                 # pytest suite
-└── worker/                    # Model-independent GPU worker (TripoSR active, SF3D disabled)
-    ├── nexorra_worker.py      # rembg -> OpenCLIP -> ImageTo3DProvider -> confidence -> upload
-    ├── providers/             # ImageTo3DProvider interface, factory, TripoSRProvider, SF3D
-    ├── build_notebook.py      # Generates colab_worker.ipynb (optional notebook)
-    └── colab_worker.ipynb     # Optional T4 GPU worker notebook
+│   ├── src/components/        # Viewer (viewer.tsx), chrome, footer, processing studio
+│   ├── src/lib/               # API client, CSP builder, GPU polling/realtime, studio state
+│   └── src/routes/            # /, /dashboard, /new, /model, /history, /settings, /login, /services, /faq, /privacy, /terms
+├── backend/                   # FastAPI API, Postgres queue, storage & mesh checks
+│   ├── app/routers/           # projects, assets, internal worker endpoints, auth_routes
+│   ├── app/services/          # auth, job_queue, job_state, limits, meshops, storage
+│   ├── migrations/            # 0001_init.sql, 0002_supabase_auth.sql, 0003_jobs_realtime.sql
+│   ├── scripts/               # setup_storage_buckets.py (and legacy migration scripts)
+│   └── tests/                 # pytest suite (CI runs against requirements-dev.txt)
+└── worker/                    # Asynchronous GPU reconstruction worker
+    ├── nexorra_worker.py      # Poll loop, preprocessing, confidence, quality report, upload
+    ├── providers/             # ImageTo3DProvider interface, factory, TripoSRProvider, SF3D (disabled)
+    ├── evaluation/            # Quality benchmarking helpers
+    ├── build_notebook.py      # Generates colab_worker.ipynb
+    ├── colab_worker.ipynb     # GPU worker notebook for Kaggle / Colab
+    └── mock_worker.py         # Test/CI-only mock worker (requires NEXORRA_ALLOW_MOCK=1)
 ```
 
-> **Deployment note:** When deploying the frontend to Vercel, set the **Root Directory** to `frontend`.
+---
 
-## Environment Variables (`.env`)
+## Setup & Run (Windows PowerShell)
 
-Copy `.env.example` to `.env` at the repo root (`.env` is gitignored and never committed). Never put `SUPABASE_SERVICE_ROLE_KEY` in frontend code or `VITE_*` variables:
+### 1. Environment Variables
+Copy `.env.example` to `.env` at the repo root (and `frontend/.env.local` with `VITE_API_URL=http://localhost:8000` if needed). Never commit `.env` or expose `SUPABASE_SERVICE_ROLE_KEY` to the frontend.
 
-| Variable | Description | Example |
+| Variable | Side | Purpose |
 | :--- | :--- | :--- |
-| `DATABASE_URL` | Supabase Session or Transaction pooler URL | `postgresql://postgres.REF:PASS@aws-0-REGION.pooler.supabase.com:6543/postgres` |
-| `SUPABASE_URL` | Supabase project URL (backend) | `https://PROJECT_REF.supabase.co` |
-| `SUPABASE_PUBLISHABLE_KEY` | Supabase publishable/anon key (backend fallback auth check) | `sb_publishable_...` |
-| `SUPABASE_SERVICE_ROLE_KEY` | Backend/worker-only service role key (storage & RLS bypass) | `<service-role-key>` |
-| `VITE_SUPABASE_URL` | Supabase project URL (frontend) | `https://PROJECT_REF.supabase.co` |
-| `VITE_SUPABASE_PUBLISHABLE_KEY` | Supabase publishable/anon key (frontend) | `sb_publishable_...` |
-| `STORAGE_BACKEND` | Storage backend (`local` or `supabase`) | `local` |
-| `WORKER_TOKEN` | Shared worker secret (32+ chars) | `<random 48+ chars>` |
-| `STORAGE_ROOT` | Local fallback storage directory | `backend/storage` |
-| `CORS_ORIGINS` | Allowed frontend origins | `http://localhost:8080` |
-| `VITE_API_URL` | Backend URL for Vite Studio | `http://localhost:8000` |
-| `PUBLIC_BACKEND_URL` | Tunnel URL for Kaggle GPU worker (optional) | `https://your-tunnel.trycloudflare.com` |
+| `DATABASE_URL` | Backend / Worker | Supabase Session or Transaction pooler Postgres URL |
+| `SUPABASE_URL` | Backend | Supabase project URL for JWKS / Auth checks |
+| `SUPABASE_PUBLISHABLE_KEY` | Backend | Supabase publishable/anon key |
+| `SUPABASE_SERVICE_ROLE_KEY` | Backend only | Private Storage bucket access & setup script |
+| `VITE_SUPABASE_URL` | Frontend | Supabase project URL for browser client |
+| `VITE_SUPABASE_PUBLISHABLE_KEY` | Frontend | Supabase publishable/anon key for browser client |
+| `VITE_API_URL` | Frontend | FastAPI base URL (`http://localhost:8000`) |
+| `STORAGE_BACKEND` | Backend | `local` (default for dev/tests) or `supabase` |
+| `STORAGE_ROOT` | Backend | Local disk storage directory (`backend/storage`) |
+| `WORKER_TOKEN` | Backend / Worker | Shared secret (32+ characters) for `/api/internal/*` |
+| `CORS_ORIGINS` | Backend | Comma-separated allowed frontend origins |
+| `PUBLIC_BACKEND_URL` | Worker | HTTPS tunnel URL pointing to port `8000` |
+| `MODEL_BACKEND` | Worker | `triposr` (default); `sf3d` is disabled unless `NEXORRA_ENABLE_SF3D=1` |
+| `MC_RESOLUTION` | Worker | Marching cubes resolution (default `320`, auto-falls back to `256` on OOM) |
+| `BEST_OF` | Worker | Optional multi-ratio candidate selection (default `1`) |
+| `NEXORRA_ALLOW_MOCK` | Tests / CI | Must be `1` to run `pipeline="mock"` or `mock_worker.py` |
 
-## Supabase Setup (Database, Storage & Auth)
+### 2. Supabase Migrations & Storage Buckets
+Run the SQL migrations in order in the Supabase SQL Editor:
+1. `backend/migrations/0001_init.sql` — core `projects`, `assets`, `jobs`, and `versions` tables.
+2. `backend/migrations/0002_supabase_auth.sql` — `public.profiles`, auth signup trigger, and Row Level Security policies.
+3. `backend/migrations/0003_jobs_realtime.sql` — `jobs_own_select` policy and adds `public.jobs` to `supabase_realtime`.
 
-1. **Apply the Postgres migrations** in the Supabase SQL Editor (in order):
-   - `backend/migrations/0001_init.sql`
-   - `backend/migrations/0002_supabase_auth.sql` (creates `public.profiles`, the `auth.users` signup trigger, and enables Row Level Security)
-2. **Use the pooler connection string** (Session or Transaction pooler) for `DATABASE_URL` in `.env` — the direct connection can be IPv6-only on some plans and may fail on mobile networks.
-3. **Configure Supabase Auth** in the Supabase dashboard:
-   - **Authentication → Providers → Email**: enable Email.
-   - **Authentication → Sign In / Providers → Email**: turn **off** *Confirm email* for local development (turn it **on** before deployment). When enabled, `signUp` sends a confirmation link and the user must confirm their email before `signInWithPassword` issues a session.
-   - **Authentication → URL Configuration**: set **Site URL** to `http://localhost:8080` and add `http://localhost:8080` (plus your deployed URL later) to **Redirect URLs**.
-4. **Create private storage buckets** (`photos` and `outputs`) if using `STORAGE_BACKEND=supabase`:
-   ```sh
-   python backend/scripts/setup_storage_buckets.py
-   ```
-   Buckets remain private; the backend serves GLB/OBJ/STL and textures through authenticated API routes.
+If using `STORAGE_BACKEND=supabase`, create the private `photos` and `outputs` buckets:
+```powershell
+python backend/scripts/setup_storage_buckets.py
+```
 
-## Running Locally (Supabase + Mock Worker)
+### 3. Install & Run Locally (PowerShell)
+```powershell
+# Root dependencies (concurrently)
+npm install
 
-1. **Install dependencies:**
-   ```sh
-   npm install
-   npm --prefix frontend install
-   cd backend && pip install -r requirements-dev.txt
-   ```
-2. **Configure `.env`** with `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`, and `WORKER_TOKEN`.
-3. **Start the Studio & API together:**
-   ```sh
-   npm run dev
-   ```
-   - Studio: `http://localhost:8080`
-   - FastAPI backend: `http://localhost:8000`
-4. **Start the local mock worker** (in another terminal):
-   ```sh
-   npm run dev:worker
-   ```
+# Frontend dependencies
+npm --prefix frontend install
 
-## Run with Kaggle Notebooks (GPU)
+# Backend virtual environment & dependencies
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r backend/requirements-dev.txt
 
-1. Start the FastAPI backend on port `8000` (e.g. `npm run dev` or `uvicorn app.main:app --port 8000`).
-2. Expose **port `8000`** (not `8080`, which is the Vite frontend):
-   ```sh
+# Start frontend (http://localhost:8080) and FastAPI backend (http://localhost:8000)
+npm run dev
+```
+> **Deployment note:** When deploying `frontend/` to Vercel, set the **Root Directory** to `frontend`.
+
+---
+
+## GPU Worker Workflow (Kaggle / Colab)
+
+1. **Start the local backend** on port `8000` (`npm run dev` or `npm run dev:backend`).
+2. **Start ngrok on port `8000`** (never `8080`, which is the Vite frontend):
+   ```powershell
    ngrok http 8000
    ```
-3. Copy the HTTPS tunnel URL to `PUBLIC_BACKEND_URL` in `backend/.env` (or root `.env`) and to `BACKEND_URL` in Kaggle **Add-ons → Secrets** (alongside `DATABASE_URL`, `WORKER_TOKEN`, and `HF_TOKEN`).
-4. Open `<PUBLIC_BACKEND_URL>/health` in a browser first and confirm it returns `{"ok": true}` (not Vite's `"Blocked request"` page).
-5. Create a Kaggle Notebook with **Accelerator: GPU T4 x2** and **Internet: On**, clone this repo + `VAST-AI-Research/TripoSR`, set `MODEL_BACKEND=triposr`, and run `nexorra_worker.poll_forever(...)`.
+3. **Configure secrets** in Kaggle **Add-ons → Secrets** (or Colab Secrets):
+   - `DATABASE_URL`: Supabase pooler connection string
+   - `WORKER_TOKEN`: exact match to `WORKER_TOKEN` in `.env`
+   - `BACKEND_URL`: your `https://...` ngrok URL (`PUBLIC_BACKEND_URL`)
+   - `HF_TOKEN`: optional Hugging Face token
+4. Open `<BACKEND_URL>/health` in a browser and confirm it returns `{"ok": true}` before starting the worker.
+5. **Run `worker/colab_worker.ipynb`** (generated by `python worker/build_notebook.py`) on a T4 GPU runtime.
 
-## Known Limits
+### Pipeline Stages & Outputs
+1. `removing_background` (10%): `rembg` isolates the foreground, thresholds alpha at 128, keeps the largest connected component, and applies category-aware framing (`0.85` + square padding for products; `0.90` + tight crop for figurines/characters) → `mask.png`.
+2. `recognizing` (25%): OpenCLIP (`ViT-B-32`) classifies the object label unless `label_locked=true`.
+3. `generating` (55%): `TripoSRProvider` reconstructs the mesh, bakes a 1024 px UV texture atlas via `xatlas` + `moderngl` (falling back to vertex colors if no GL context), exports `model.glb`, `model.obj`, `model.stl`, and generates decimated LODs (`model_med.glb` at 30% faces, `model_low.glb` at 10% faces).
+4. `confidence` (85%): `stage_confidence()` projects vertices against `cleaned_fg_mask.png` and checks camera-facing normals (`nz > 0.05`) to write per-vertex float32 values (`1.0` = seen, `0.0` = inferred) into `confidence.bin`. The Three.js viewer (`frontend/src/components/viewer.tsx`) maps `>= 0.5` to teal and `< 0.5` to amber when the Confidence overlay is toggled on.
+5. `uploading` (95%): Uploads outputs via `/api/internal/assets/{asset_id}/outputs/{filename}` and records `quality_report.json` and `match_score`.
 
-- When `STORAGE_BACKEND=local`, outputs are stored on the local disk (`STORAGE_ROOT`). Use `STORAGE_BACKEND=supabase` for cloud object storage.
-- The Kaggle GPU worker depends on the tunnel (`PUBLIC_BACKEND_URL`). If the tunnel URL changes, update `BACKEND_URL` in your Kaggle Secrets.
-- Real 3D reconstruction (`TripoSR` / `rembg` / `OpenCLIP`) requires a GPU worker (`MODEL_BACKEND=triposr` by default; `sf3d` provider is registered but disabled unless `SF3D_ENABLED=1`).
-- Single-view reconstruction cannot directly observe occluded cavities (such as the deep inside of a mug from a side angle); unseen surfaces are AI-inferred and highlighted as inferred in the confidence overlay.
+---
 
-## Tests
+## API Endpoint Summary
 
-```sh
-npm test
-```
+- **Health:** `GET /health`
+- **Projects & Uploads:** `GET /projects`, `POST /projects`, `GET /projects/{id}`, `DELETE /projects/{id}`, `POST /projects/{id}/assets`, `GET /assets/{id}/quality`
+- **Generation & Exports:** `POST /assets/{id}/label`, `POST /assets/{id}/generate`, `GET /jobs/{id}`, `GET /assets/{id}/model`, `GET /assets/{id}/confidence`, `GET /assets/{id}/quality-report`, `GET /assets/{id}/export/{filename}`, `POST /assets/{id}/export-check`, `POST /assets/{id}/versions`, `DELETE /assets/{id}`
+- **Internal Worker (`X-Worker-Token`):** `GET /api/internal/assets/{id}/input`, `PUT /api/internal/assets/{id}/outputs/{filename}`, `POST /api/internal/jobs/{id}/heartbeat`, `POST /api/internal/jobs/{id}/complete`, `POST /api/internal/jobs/{id}/fail`
 
-Or run individually:
-```sh
+---
+
+## Testing & CI
+
+CI (`.github/workflows/ci.yml`) runs on Node 22 and Python 3.10 with a Postgres 16 service:
+```powershell
+npm --prefix frontend install
 npm --prefix frontend test
-cd backend && python -m pytest tests -q
+npm --prefix frontend run typecheck
+pip install -r backend/requirements-dev.txt
+python -m pytest backend/tests -q
 ```
-*(Note: Backend and worker are tested on Python 3.10 and 3.12. `test_gpu_integration` is skipped unless `NEXORRA_GPU=1`. Set `TEST_DATABASE_URL` to run backend tests against a real Postgres instance.)*
+- `test_gpu_integration` is skipped unless `NEXORRA_GPU=1`.
+- Set `TEST_DATABASE_URL` to run backend tests against a live Postgres database instead of the in-memory stub.
+
+---
+
+## Security Notes
+
+- **Row Level Security:** Supabase migrations (`0002`, `0003`) isolate `profiles`, `projects`, `assets`, `jobs`, and `versions` by `auth.uid()`.
+- **JWT Verification:** `backend/app/services/auth.py` verifies Supabase JWTs against JWKS (`RS256`/`ES256`) with issuer/audience checks.
+- **Worker Auth:** `/api/internal/*` requires `X-Worker-Token` matching `WORKER_TOKEN` (minimum 32 characters, validated at startup).
+- **Server-Side Keys:** `SUPABASE_SERVICE_ROLE_KEY` is only read on the backend/storage setup script and is never exposed in `frontend/` or `VITE_*` variables.
+- **CSP:** `frontend/src/lib/csp.ts` injects a strict `Content-Security-Policy` meta tag allowing `'self'`, Supabase, `VITE_API_URL`, `blob:` web workers, and approved image hosts.
+
+---
+
+## Troubleshooting
+
+- **`PoolTimeout` / Postgres connection errors:** Use the Supabase **Session or Transaction pooler** URL for `DATABASE_URL` (direct DB hosts can be IPv6-only).
+- **CORS errors in browser:** Ensure `CORS_ORIGINS` includes `http://localhost:8080` (or your deployed frontend origin).
+- **Worker 403 / Vite `"Blocked request"`:** Your ngrok tunnel is pointing at port `8080` instead of `8000`. Run `ngrok http 8000` and update `BACKEND_URL` / `PUBLIC_BACKEND_URL`.
+- **Job stuck in `queued`:** Confirm the Kaggle/Colab worker cell is running and `BACKEND_URL` matches the active ngrok URL. Stale running jobs recover after 300 s (up to 3 retries).
+- **Notebook CUDA OOM:** Lower `MC_RESOLUTION` (e.g. `256`), set `BEST_OF=1`, or restart the notebook GPU session to clear fragmented VRAM.
+
+---
+
+## Project Rules for Coding Agents
+
+- **App runtime:** Frontend runs on Vite (`0.0.0.0:8080`); FastAPI runs on port `8000`. Keep `frontend/public/__grok/`, `frontend/server/`, and `<PreviewHostBridge />` intact.
+- **No fake production paths:** Never add mock fallbacks or placeholder metrics to production routes; `pipeline="mock"` requires `NEXORRA_ALLOW_MOCK=1`.
+- **Verification:** Always run `npm --prefix frontend run typecheck`, `npm --prefix frontend test`, and `pytest backend/tests -q` (against `backend/requirements-dev.txt`) before finishing.
+
+---
+
+## Planned Features
+
+- Multi-view photo fusion (combining multiple angles into a single reconstruction)
+- Metric scale calibration from reference markers
+- Automated post-processing presets for 3D printing hollowing/base-flattening
