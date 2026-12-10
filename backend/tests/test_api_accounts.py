@@ -132,7 +132,7 @@ def test_meshops_and_version(client):
     verts, tris, watertight = parse_obj(obj)
     assert verts == 4 and tris == 2 and watertight is False
     notes = export_checks(obj, b"solid x\nendsolid x\n", "mm")
-    assert any(n["target"] == "unity" and n["level"] == "pass" for n in notes)
+    assert any(n["target"] == "unity" and n["level"] == "warning" for n in notes)
 
     loose_id = "22222222-2222-4222-8222-222222222222"
     with db.connection() as conn:

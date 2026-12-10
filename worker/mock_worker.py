@@ -27,6 +27,8 @@ def _load_root_env() -> None:
 
 def main():
     _load_root_env()
+    if os.environ.get("NEXORRA_ALLOW_MOCK") != "1":
+        raise SystemExit("mock_worker.py is for tests/CI only. Set NEXORRA_ALLOW_MOCK=1 to run.")
     database_url = select_database_url()
     backend = os.environ.get("BACKEND_URL", "http://127.0.0.1:8000")
     token = os.environ["WORKER_TOKEN"]

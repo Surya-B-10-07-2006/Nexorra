@@ -43,12 +43,18 @@ def parse_glb_summary(glb_bytes: bytes) -> dict:
     }
 
 
-def parse_obj(text: str) -> tuple[int, int, bool]:
-    verts = 0
-    faces = []
+MIN_PLAUSIBLE_TRIANGLES = 100
+
+
+def analyze_obj(text: str) -> dict:
+    """Parse an OBJ mesh and inspect topology, face count, and bounding box plausibility."""
+    coords: list[tuple[float, float, float]] = []
+    faces: list[tuple[int, int, int]] = []
     for line in text.splitlines():
         if line.startswith("v "):
-            verts += 1
+            parts = line.split()[1:4]
+            if len(parts) == 3:
+                coords.append((float(parts[0]), float(parts[1]), float(parts[2])))
         elif line.startswith("f "):
             idx = []
             for part in line.split()[1:]:
@@ -56,33 +62,81 @@ def parse_obj(text: str) -> tuple[int, int, bool]:
             if len(idx) >= 3:
                 for i in range(1, len(idx) - 1):
                     faces.append((idx[0], idx[i], idx[i + 1]))
+
     edges: dict[tuple[int, int], int] = {}
     for a, b, c in faces:
         for u, v in ((a, b), (b, c), (c, a)):
             key = (u, v) if u < v else (v, u)
             edges[key] = edges.get(key, 0) + 1
-    watertight = bool(faces) and all(count == 2 for count in edges.values())
-    return verts, len(faces), watertight
+
+    non_manifold_edges = sum(1 for count in edges.values() if count > 2)
+    boundary_edges = sum(1 for count in edges.values() if count == 1)
+    watertight = bool(faces) and non_manifold_edges == 0 and boundary_edges == 0
+
+    plausible_bounds = False
+    if coords:
+        xs = [c[0] for c in coords]
+        ys = [c[1] for c in coords]
+        zs = [c[2] for c in coords]
+        extents = (max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs))
+        plausible_bounds = all(1e-4 < e < 1000.0 for e in extents)
+
+    return {
+        "vertices": len(coords),
+        "triangles": len(faces),
+        "watertight": watertight,
+        "non_manifold_edges": non_manifold_edges,
+        "boundary_edges": boundary_edges,
+        "plausible_bounds": plausible_bounds,
+    }
+
+
+def parse_obj(text: str) -> tuple[int, int, bool]:
+    info = analyze_obj(text)
+    return info["vertices"], info["triangles"], info["watertight"]
 
 
 def export_checks(obj_text: str | None, stl_bytes: bytes | None, units: str = "cm") -> list[dict]:
     notes = []
-    triangles = 0
-    watertight = False
-    if obj_text:
-        _verts, triangles, watertight = parse_obj(obj_text)
-    if watertight:
-        notes.append({"level": "pass", "target": "print", "text": "Mesh looks watertight (every edge is shared by two triangles)."})
+    info = analyze_obj(obj_text) if obj_text else {
+        "vertices": 0,
+        "triangles": 0,
+        "watertight": False,
+        "non_manifold_edges": 0,
+        "boundary_edges": 0,
+        "plausible_bounds": False,
+    }
+    triangles = info["triangles"]
+    watertight = info["watertight"]
+    non_manifold = info["non_manifold_edges"]
+    plausible_bounds = info["plausible_bounds"]
+    plausible_faces = triangles >= MIN_PLAUSIBLE_TRIANGLES
+
+    if not plausible_faces:
+        notes.append({"level": "warning", "target": "print", "text": f"Mesh has only {triangles} triangles (minimum {MIN_PLAUSIBLE_TRIANGLES} for a reconstructed object)."})
+    elif non_manifold > 0:
+        notes.append({"level": "warning", "target": "print", "text": f"Mesh has {non_manifold} non-manifold edge(s). Repair before slicing."})
+    elif not plausible_bounds:
+        notes.append({"level": "warning", "target": "print", "text": "Mesh bounding box is flat or degenerate."})
+    elif watertight:
+        notes.append({"level": "pass", "target": "print", "text": "Mesh is watertight with manifold edges and plausible bounds."})
     else:
         notes.append({"level": "warning", "target": "print", "text": "Not watertight. A slicer may refuse this mesh or fill holes on its own."})
-    if triangles <= UNITY_TRIANGLE_BUDGET:
+
+    if not plausible_faces or not plausible_bounds:
+        notes.append({"level": "warning", "target": "unity", "text": f"{triangles} triangles — mesh failed geometry plausibility checks for Unity."})
+    elif triangles <= UNITY_TRIANGLE_BUDGET:
         notes.append({"level": "pass", "target": "unity", "text": f"{triangles} triangles, inside the Unity budget of {UNITY_TRIANGLE_BUDGET}."})
     else:
         notes.append({"level": "warning", "target": "unity", "text": f"{triangles} triangles exceeds the Unity budget of {UNITY_TRIANGLE_BUDGET}."})
-    if triangles <= UNREAL_TRIANGLE_BUDGET:
+
+    if not plausible_faces or not plausible_bounds:
+        notes.append({"level": "warning", "target": "unreal", "text": f"{triangles} triangles — mesh failed geometry plausibility checks for Unreal."})
+    elif triangles <= UNREAL_TRIANGLE_BUDGET:
         notes.append({"level": "pass", "target": "unreal", "text": f"{triangles} triangles, inside the Unreal budget of {UNREAL_TRIANGLE_BUDGET}."})
     else:
         notes.append({"level": "warning", "target": "unreal", "text": f"{triangles} triangles exceeds the Unreal budget of {UNREAL_TRIANGLE_BUDGET}."})
+
     if stl_bytes is not None:
         if units not in {"mm", "cm", "in"}:
             notes.append({"level": "warning", "target": "stl", "text": "STL has no unit field. Set mm, cm, or in before printing."})

@@ -197,6 +197,24 @@ def _get_clip():
     return _CLIP_CACHE
 
 
+# Category-aware preprocessing table: (foreground_ratio, padding_mode)
+# Products use 0.85 with square padding; figurines/characters use 0.90 with a tighter crop.
+CATEGORY_PREPROCESS_TABLE: dict[str, tuple[float, str]] = {
+    "person": (0.90, "tight"),
+    "character": (0.90, "tight"),
+    "sculpture": (0.90, "tight"),
+    "figurine": (0.90, "tight"),
+    "animal": (0.90, "tight"),
+}
+DEFAULT_CATEGORY_PREPROCESS: tuple[float, str] = (0.85, "square")
+
+
+def preprocess_params_for_label(label: str | None) -> tuple[float, str]:
+    """Return (foreground_ratio, padding_mode) for an OpenCLIP category label."""
+    key = (label or "").strip().lower()
+    return CATEGORY_PREPROCESS_TABLE.get(key, DEFAULT_CATEGORY_PREPROCESS)
+
+
 def preprocess_image(
     image: bytes,
     remove_bg: bool = True,
@@ -204,6 +222,7 @@ def preprocess_image(
     debug_dir: Path | None = None,
     bg_color: tuple[int, int, int] = BG_COLOR,
     foreground_ratio: float = 0.85,
+    padding_mode: str = "square",
 ) -> tuple[bytes, dict]:
     """EXIF-orient, upscale <512px with Lanczos, threshold alpha 128, keep largest CC, 85% fg on mid-grey."""
     from PIL import Image, ImageFilter, ImageOps
@@ -276,7 +295,14 @@ def preprocess_image(
         if bbox:
             rgba = rgba.crop(bbox)
 
-        # Place foreground at foreground_ratio (default 85%) of the 512 frame on mid-grey (127,127,127)
+        if padding_mode == "square":
+            # Pad cropped RGBA symmetrically to a square before scaling (products: 0.85)
+            sq_side = max(1, max(rgba.width, rgba.height))
+            sq_rgba = Image.new("RGBA", (sq_side, sq_side), (*bg_color, 0))
+            sq_rgba.paste(rgba, ((sq_side - rgba.width) // 2, (sq_side - rgba.height) // 2))
+            rgba = sq_rgba
+
+        # Place foreground at foreground_ratio (0.85 products / 0.90 figurines & characters) of the 512 frame on mid-grey
         fg_target = max(1, int(round(target_size * foreground_ratio)))
         fg_max = max(1, max(rgba.width, rgba.height))
         fg_scale = fg_target / fg_max
@@ -309,6 +335,7 @@ def preprocess_image(
         "original_size": [orig_w, orig_h],
         "model_input_size": [target_size, target_size],
         "foreground_ratio_target": foreground_ratio,
+        "padding_mode": padding_mode,
     }
     if fg_ratio is not None:
         meta["foreground_ratio"] = fg_ratio
@@ -385,10 +412,150 @@ def stage_quality_report(
     return json.dumps(report, indent=2).encode("utf-8")
 
 
-def stage_confidence(vertex_count: int, observed_ratio: float = 0.65) -> bytes:
-    """Float32 per vertex, same order the mesh was exported in. 1 = observed, 0 = inferred."""
-    observed = max(0, min(vertex_count, int(vertex_count * observed_ratio)))
-    values = [1.0] * observed + [0.0] * (vertex_count - observed)
+def _extract_glb_positions_and_normals(glb: bytes) -> tuple[list[tuple[float, float, float]], list[tuple[float, float, float]]]:
+    """Extract vertex positions and normals from a GLB using trimesh or pure-Python glTF parsing."""
+    try:
+        import numpy as np
+        import trimesh
+
+        loaded = trimesh.load(io.BytesIO(glb), file_type="glb")
+        meshes = (
+            [g for g in loaded.geometry.values() if hasattr(g, "vertices")]
+            if hasattr(loaded, "geometry") and isinstance(loaded.geometry, dict)
+            else ([loaded] if hasattr(loaded, "vertices") else [])
+        )
+        pos_list: list[tuple[float, float, float]] = []
+        nrm_list: list[tuple[float, float, float]] = []
+        for m in meshes:
+            verts = np.asarray(m.vertices, dtype=np.float32)
+            norms = np.asarray(m.vertex_normals, dtype=np.float32) if len(m.vertices) > 0 else np.zeros_like(verts)
+            pos_list.extend(tuple(map(float, p)) for p in verts)
+            nrm_list.extend(tuple(map(float, n)) for n in norms)
+        if pos_list:
+            return pos_list, nrm_list
+    except Exception:
+        pass
+
+    # Pure-Python glTF 2.0 binary fallback (works without trimesh in CI)
+    try:
+        import json
+
+        if len(glb) < 20 or glb[:4] != b"glTF":
+            return [], []
+        json_len, json_type = struct.unpack_from("<II", glb, 12)
+        if json_type != 0x4E4F534A:
+            return [], []
+        gltf = json.loads(glb[20 : 20 + json_len].decode("utf-8"))
+        bin_offset = 20 + json_len
+        if bin_offset + 8 > len(glb):
+            return [], []
+        bin_len, bin_type = struct.unpack_from("<II", glb, bin_offset)
+        if bin_type != 0x004E4942:
+            return [], []
+        bin_chunk = glb[bin_offset + 8 : bin_offset + 8 + bin_len]
+        accessors = gltf.get("accessors") or []
+        views = gltf.get("bufferViews") or []
+
+        def _read_vec3(acc_idx: int) -> list[tuple[float, float, float]]:
+            acc = accessors[acc_idx]
+            bv = views[acc["bufferView"]]
+            offset = int(bv.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
+            stride = int(bv.get("byteStride") or 12)
+            count = int(acc["count"])
+            return [struct.unpack_from("<3f", bin_chunk, offset + i * stride) for i in range(count)]
+
+        def _read_indices(acc_idx: int) -> list[int]:
+            acc = accessors[acc_idx]
+            bv = views[acc["bufferView"]]
+            offset = int(bv.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
+            ctype = int(acc["componentType"])
+            fmt, size = ("<H", 2) if ctype == 5123 else ("<I", 4)
+            count = int(acc["count"])
+            return [struct.unpack_from(fmt, bin_chunk, offset + i * size)[0] for i in range(count)]
+
+        positions: list[tuple[float, float, float]] = []
+        normals: list[tuple[float, float, float]] = []
+        for mesh in gltf.get("meshes") or []:
+            for prim in mesh.get("primitives") or []:
+                attrs = prim.get("attributes") or {}
+                if "POSITION" not in attrs:
+                    continue
+                p_verts = _read_vec3(int(attrs["POSITION"]))
+                if "NORMAL" in attrs:
+                    p_norms = _read_vec3(int(attrs["NORMAL"]))
+                else:
+                    # Compute smooth vertex normals from triangle faces
+                    accum = [[0.0, 0.0, 0.0] for _ in p_verts]
+                    if "indices" in prim:
+                        idxs = _read_indices(int(prim["indices"]))
+                    else:
+                        idxs = list(range(len(p_verts)))
+                    for i in range(0, len(idxs) - 2, 3):
+                        i0, i1, i2 = idxs[i], idxs[i + 1], idxs[i + 2]
+                        ax, ay, az = p_verts[i0]
+                        bx, by, bz = p_verts[i1]
+                        cx, cy, cz = p_verts[i2]
+                        ux, uy, uz = bx - ax, by - ay, bz - az
+                        vx, vy, vz = cx - ax, cy - ay, cz - az
+                        nx = uy * vz - uz * vy
+                        ny = uz * vx - ux * vz
+                        nz = ux * vy - uy * vx
+                        for idx in (i0, i1, i2):
+                            accum[idx][0] += nx
+                            accum[idx][1] += ny
+                            accum[idx][2] += nz
+                    p_norms = []
+                    for nx, ny, nz in accum:
+                        mag = (nx * nx + ny * ny + nz * nz) ** 0.5
+                        p_norms.append((nx / mag, ny / mag, nz / mag) if mag > 1e-8 else (0.0, 0.0, 0.0))
+                positions.extend(p_verts)
+                normals.extend(p_norms)
+        return positions, normals
+    except Exception:
+        return [], []
+
+
+def stage_confidence(
+    glb: bytes,
+    cleaned_fg_mask: bytes | None = None,
+    obj: bytes | None = None,
+) -> bytes:
+    """Compute per-vertex confidence (1.0 = seen, 0.0 = inferred) from camera-facing normals & foreground mask."""
+    positions, normals = _extract_glb_positions_and_normals(glb)
+    if not positions:
+        count = max(1, vertex_count_from_glb(glb, obj))
+        values = [0.0] * count
+        return struct.pack(f"<{len(values)}f", *values)
+
+    mask_img = None
+    if cleaned_fg_mask:
+        try:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(cleaned_fg_mask)) as m:
+                mask_img = m.convert("L")
+        except Exception:
+            mask_img = None
+
+    xs = [p[0] for p in positions]
+    ys = [p[1] for p in positions]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    span = max(1e-6, max(max_x - min_x, max_y - min_y))
+    cx = 0.5 * (min_x + max_x)
+    cy = 0.5 * (min_y + max_y)
+
+    values: list[float] = []
+    for (x, y, _z), (_nx, _ny, nz) in zip(positions, normals):
+        faces_camera = nz > 0.05
+        in_fg = True
+        if mask_img is not None:
+            u = max(0.0, min(1.0, (x - cx) / span + 0.5))
+            v = max(0.0, min(1.0, 0.5 - (y - cy) / span))
+            px = min(mask_img.width - 1, max(0, int(round(u * (mask_img.width - 1)))))
+            py = min(mask_img.height - 1, max(0, int(round(v * (mask_img.height - 1)))))
+            in_fg = mask_img.getpixel((px, py)) >= 128
+        values.append(1.0 if (faces_camera and in_fg) else 0.0)
     return struct.pack(f"<{len(values)}f", *values)
 
 
@@ -601,7 +768,16 @@ def compute_match_score(
     }
 
 
+def _require_mock_allowed() -> None:
+    if os.environ.get("NEXORRA_ALLOW_MOCK") != "1":
+        raise RuntimeError(
+            "Mock pipeline is disabled in production. Set NEXORRA_ALLOW_MOCK=1 for tests/CI only."
+        )
+
+
 def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gpu") -> None:
+    if pipeline == "mock":
+        _require_mock_allowed()
     import time
 
     job_id = str(job["id"])
@@ -649,11 +825,29 @@ def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gp
                 conn.commit()
 
     try:
+        resolved_label: tuple[str, float] | None = None
+        if pipeline == "gpu":
+            if asset.get("label_locked") and asset.get("label"):
+                resolved_label = (str(asset["label"]), float(asset.get("label_confidence") or 1.0))
+            else:
+                try:
+                    resolved_label = stage_recognizing(image)
+                except Exception as clip_exc:
+                    logger.warning("Pre-segmentation OpenCLIP classification skipped: %s", clip_exc)
+        active_label = resolved_label[0] if resolved_label else (asset.get("label") or "object")
+        cat_fg_ratio, cat_pad_mode = preprocess_params_for_label(active_label)
+
         start = timed("removing_background")
         mask = _load_checkpoint(ckpt, "mask.png")
         if mask is None:
             if pipeline == "gpu":
-                mask, meta = preprocess_image(image, remove_bg=True, debug_dir=work)
+                mask, meta = preprocess_image(
+                    image,
+                    remove_bg=True,
+                    debug_dir=work,
+                    foreground_ratio=cat_fg_ratio,
+                    padding_mode=cat_pad_mode,
+                )
                 warn_preprocessing(image, meta, job_id=job_id, check_clip=True)
                 _save_input_dims(meta)
             else:
@@ -669,7 +863,9 @@ def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gp
 
         start = timed("recognizing")
         if not asset.get("label_locked") and not _load_checkpoint(ckpt, "label.txt"):
-            if pipeline == "gpu":
+            if resolved_label is not None:
+                label, score = resolved_label
+            elif pipeline == "gpu":
                 label, score = stage_recognizing(image)
             else:
                 label, score = asset.get("label") or "object", 0.5
@@ -687,20 +883,28 @@ def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gp
         glb = _load_checkpoint(ckpt, "model.glb")
         obj = _load_checkpoint(ckpt, "model.obj")
         stl = _load_checkpoint(ckpt, "model.stl")
+        glb_med = _load_checkpoint(ckpt, "model_med.glb")
+        glb_low = _load_checkpoint(ckpt, "model_low.glb")
         match_score: dict[str, float] | None = None
         if not (glb and obj and stl):
             if pipeline == "gpu":
                 best_of = max(1, int(os.environ.get("BEST_OF", "1")))
                 if best_of > 1:
                     ratios = [0.80, 0.85, 0.90]
-                    candidates: list[tuple[float, dict[str, float], bytes, bytes, bytes, bytes]] = []
+                    candidates: list[tuple[float, dict[str, float], bytes, bytes, bytes, bytes, bytes | None, bytes | None]] = []
                     for idx in range(best_of):
                         ratio = ratios[idx % len(ratios)]
                         cand_dir = work / f"cand_{idx}"
                         cand_mask, _ = preprocess_image(
-                            image, remove_bg=True, debug_dir=cand_dir, foreground_ratio=ratio
+                            image,
+                            remove_bg=True,
+                            debug_dir=cand_dir,
+                            foreground_ratio=ratio,
+                            padding_mode=cat_pad_mode,
                         )
                         c_glb, c_obj, c_stl = stage_generating(cand_mask, cand_dir)
+                        c_med = (cand_dir / "model_med.glb").read_bytes() if (cand_dir / "model_med.glb").is_file() else None
+                        c_low = (cand_dir / "model_low.glb").read_bytes() if (cand_dir / "model_low.glb").is_file() else None
                         cleaned_fg = (
                             (cand_dir / "cleaned_fg_mask.png").read_bytes()
                             if (cand_dir / "cleaned_fg_mask.png").is_file()
@@ -708,13 +912,15 @@ def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gp
                         )
                         c_score = compute_match_score(c_glb, cleaned_fg, cand_mask)
                         logger.info("Job %s BEST_OF[%d] ratio=%.2f score=%s", job_id, idx, ratio, c_score)
-                        candidates.append((c_score["overall"], c_score, cand_mask, c_glb, c_obj, c_stl))
+                        candidates.append((c_score["overall"], c_score, cand_mask, c_glb, c_obj, c_stl, c_med, c_low))
                     candidates.sort(key=lambda item: item[0], reverse=True)
-                    _, match_score, mask, glb, obj, stl = candidates[0]
+                    _, match_score, mask, glb, obj, stl, glb_med, glb_low = candidates[0]
                     _save_checkpoint(ckpt, "mask.png", mask)
                     upload("mask.png", mask)
                 else:
                     glb, obj, stl = stage_generating(mask, work)
+                    glb_med = (work / "model_med.glb").read_bytes() if (work / "model_med.glb").is_file() else None
+                    glb_low = (work / "model_low.glb").read_bytes() if (work / "model_low.glb").is_file() else None
                     cleaned_fg = (
                         (work / "cleaned_fg_mask.png").read_bytes()
                         if (work / "cleaned_fg_mask.png").is_file()
@@ -729,6 +935,10 @@ def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gp
             _save_checkpoint(ckpt, "model.glb", glb)
             _save_checkpoint(ckpt, "model.obj", obj)
             _save_checkpoint(ckpt, "model.stl", stl)
+            if glb_med:
+                _save_checkpoint(ckpt, "model_med.glb", glb_med)
+            if glb_low:
+                _save_checkpoint(ckpt, "model_low.glb", glb_low)
         else:
             cleaned_fg = (
                 (work / "cleaned_fg_mask.png").read_bytes()
@@ -747,13 +957,21 @@ def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gp
         upload("model.glb", glb)
         upload("model.obj", obj)
         upload("model.stl", stl)
+        if glb_med:
+            upload("model_med.glb", glb_med)
+        if glb_low:
+            upload("model_low.glb", glb_low)
         finish("generating", start)
 
         start = timed("confidence")
         blob = _load_checkpoint(ckpt, "confidence.bin")
         if blob is None:
-            count = max(1, vertex_count_from_glb(glb, obj))
-            blob = stage_confidence(count)
+            cleaned_fg = (
+                (work / "cleaned_fg_mask.png").read_bytes()
+                if (work / "cleaned_fg_mask.png").is_file()
+                else None
+            )
+            blob = stage_confidence(glb, cleaned_fg_mask=cleaned_fg, obj=obj)
             _save_checkpoint(ckpt, "confidence.bin", blob)
         upload("confidence.bin", blob)
         finish("confidence", start)
@@ -946,6 +1164,8 @@ def _beat_loop(db, job_id, worker_id, stop: threading.Event):
 
 
 def poll_forever(db, worker_id: str, backend: str, token: str, pipeline: str = "gpu", once: bool = False):
+    if pipeline == "mock":
+        _require_mock_allowed()
     if not once and backend.startswith(("http://", "https://")):
         preflight_backend(backend, token)
     if pipeline == "gpu":

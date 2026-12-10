@@ -7,21 +7,30 @@ import {
   Cpu,
   Download,
   Eraser,
-  FileCode2,
-  Github,
   Layers,
   Server,
-  ShieldCheck,
   Sparkles,
   UploadCloud,
 } from "lucide-react";
 import { lazy, Suspense, useState } from "react";
 import { Navbar, useReady, useStudio } from "@/components/chrome";
+import { Footer } from "@/components/footer";
 import { Reveal } from "@/components/reveal";
 import { useCurrentUserState } from "@/lib/auth/use-current-user";
 import { currentUser, jobOf, myProjects, projectAssets } from "@/lib/studio";
 
 const Hero3DScene = lazy(() => import("@/components/hero-3d").then((m) => ({ default: m.Hero3DScene })));
+
+const TECH_LOGOS = [
+  { name: "React 19", role: "Studio UI", src: "/tech/react.png", alt: "React 19 logo" },
+  { name: "Three.js", role: "Interactive 3D Viewer", src: "/tech/threejs.png", alt: "Three.js logo" },
+  { name: "TanStack", role: "Type-Safe Router", src: "/tech/tanstack.png", alt: "TanStack logo" },
+  { name: "Tailwind CSS", role: "Design System", src: "/tech/tailwind.png", alt: "Tailwind CSS logo" },
+  { name: "Supabase", role: "Auth, Postgres & Storage", src: "/tech/supabase.png", alt: "Supabase logo" },
+  { name: "FastAPI", role: "REST API & Job Queue", src: "/tech/fastapi.png", alt: "FastAPI logo" },
+  { name: "TripoSR", role: "3D Reconstruction", src: "/tech/triposr.png", alt: "TripoSR logo" },
+  { name: "OpenCLIP", role: "Label & Alignment", src: "/tech/openclip.png", alt: "OpenCLIP logo" },
+] as const;
 
 export const Route = createFileRoute("/")({ component: Home });
 
@@ -90,17 +99,6 @@ const PLANNED_ITEMS = [
   "Owner-scoped DELETE /projects/{id} and DELETE /assets/{id} endpoints with storage cleanup",
   "Supabase Realtime live job progress streaming (pending owner SELECT RLS policy on jobs)",
   "Multi-view consistency improvements and automated mesh decimation presets",
-];
-
-const TECH_STACK = [
-  { name: "React 19", role: "UI & State" },
-  { name: "Three.js & R3F", role: "3D Viewport" },
-  { name: "TanStack Start", role: "SSR & Routing" },
-  { name: "Tailwind CSS v4", role: "Design System" },
-  { name: "FastAPI", role: "REST Pipeline" },
-  { name: "Supabase", role: "Auth, Postgres & Storage" },
-  { name: "TripoSR", role: "3D Reconstruction" },
-  { name: "rembg & OpenCLIP", role: "Segmentation & Scoring" },
 ];
 
 function Home() {
@@ -387,57 +385,30 @@ function Home() {
               </div>
             </Reveal>
 
-            <div className="mt-8 grid grid-cols-2 gap-3 sm:grid-cols-4">
-              {TECH_STACK.map(({ name, role }, idx) => (
-                <Reveal key={name} delayMs={idx * 40}>
-                  <div className="glass flex flex-col justify-between p-4 transition-colors hover:border-primary/40">
-                    <span className="font-display text-sm font-semibold text-fg">{name}</span>
-                    <span className="mt-1 text-xs text-muted">{role}</span>
+            <div className="tech-marquee mt-8" aria-label="Open tools powering Nexorra">
+              <div className="tech-marquee-track">
+                {[...TECH_LOGOS, ...TECH_LOGOS].map(({ name, role, src, alt }, idx) => (
+                  <div
+                    key={`${name}-${idx}`}
+                    aria-hidden={idx >= TECH_LOGOS.length}
+                    className="flex shrink-0 items-center gap-3 rounded-xl border border-border bg-surface/90 px-4 py-3 shadow-xs transition-colors hover:border-primary/40"
+                  >
+                    <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-white p-1.5 shadow-2xs">
+                      <img src={src} alt={idx < TECH_LOGOS.length ? alt : ""} className="h-7 w-7 object-contain" />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="font-display text-sm font-semibold text-fg whitespace-nowrap">{name}</p>
+                      <p className="text-xs text-muted whitespace-nowrap">{role}</p>
+                    </div>
                   </div>
-                </Reveal>
-              ))}
+                ))}
+              </div>
             </div>
           </div>
         </section>
       </main>
 
-      {/* Footer */}
-      <footer className="border-t border-border bg-surface/60 py-8">
-        <div className="mx-auto flex max-w-7xl flex-col items-start justify-between gap-4 px-4 sm:flex-row sm:items-center sm:px-6 lg:px-8">
-          <div className="text-sm text-muted">
-            <span className="font-display font-semibold text-fg">Nexorra</span> — 3D Asset Generation Studio
-          </div>
-          <nav aria-label="Footer links" className="flex flex-wrap items-center gap-5 text-sm text-muted">
-            <a
-              href="https://github.com/nexorra/nexorra#readme"
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1.5 transition-colors hover:text-fg"
-            >
-              <FileCode2 className="h-4 w-4" aria-hidden="true" />
-              <span>README</span>
-            </a>
-            <a
-              href="https://github.com/nexorra/nexorra#supabase-setup-database-storage--auth"
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1.5 transition-colors hover:text-fg"
-            >
-              <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-              <span>Security notes</span>
-            </a>
-            <a
-              href="https://github.com/nexorra/nexorra"
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1.5 transition-colors hover:text-fg"
-            >
-              <Github className="h-4 w-4" aria-hidden="true" />
-              <span>GitHub</span>
-            </a>
-          </nav>
-        </div>
-      </footer>
+      <Footer />
     </div>
   );
 }

@@ -18,4 +18,4 @@ STAGE_PERCENT = {
 
 MAX_RETRIES = 3
 STALE_AFTER_SECONDS = 300
-OUTPUT_FILES = ("mask.png", "model.glb", "model.obj", "model.stl", "confidence.bin", "quality_report.json")
+OUTPUT_FILES = ("mask.png", "model.glb", "model_med.glb", "model_low.glb", "model.obj", "model.stl", "confidence.bin", "quality_report.json")

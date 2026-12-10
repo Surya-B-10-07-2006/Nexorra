@@ -301,77 +301,6 @@ export function correctLabel(projectId: string, label: string) {
   save();
 }
 
-const STAGES = [
-  [8, "Removing background"],
-  [28, "Reading object label"],
-  [55, "Reconstructing surfaces"],
-  [78, "Building confidence mask"],
-  [92, "Packing GLB"],
-];
-
-const timers = new Map<string, number>();
-
-function runJob(id: string) {
-  const existing = timers.get(id);
-  if (existing) window.clearInterval(existing);
-  const handle = window.setInterval(() => {
-    const job = db.jobs.find((j) => j.id === id);
-    if (!job || job.status === "done" || job.status === "failed") {
-      window.clearInterval(handle);
-      timers.delete(id);
-      return;
-    }
-    const step = STAGES.find((s) => (s[0] as number) > job.percent) ?? STAGES[STAGES.length - 1];
-    const next = Math.min(100, job.percent + 7 + Math.round(Math.random() * 6));
-    if (next < 100) {
-      db = {
-        ...db,
-        jobs: db.jobs.map((j) =>
-          j.id === id ? { ...j, status: "running", percent: next, stage: String(step[1]), heartbeat: Date.now() } : j,
-        ),
-      };
-      save();
-      return;
-    }
-    try {
-      const version = buildVersion(job.projectId);
-      db = {
-        ...db,
-        versions: [version, ...db.versions],
-        projects: db.projects.map((p) =>
-          p.id === job.projectId ? { ...p, versionIds: [version.id, ...p.versionIds] } : p,
-        ),
-        jobs: db.jobs.map((j) =>
-          j.id === id ? { ...j, status: "done", percent: 100, stage: "Done", versionId: version.id, heartbeat: Date.now() } : j,
-        ),
-      };
-      save();
-    } catch (e) {
-      const message = e instanceof Error ? e.message : "Reconstruction failed.";
-      const retries = job.retries + 1;
-      db = {
-        ...db,
-        jobs: db.jobs.map((j) =>
-          j.id === id
-            ? {
-                ...j,
-                status: retries >= 3 ? "failed" : "queued",
-                retries,
-                percent: retries >= 3 ? j.percent : 0,
-                stage: retries >= 3 ? "Failed" : "Retrying",
-                error: message,
-                heartbeat: Date.now(),
-              }
-            : j,
-        ),
-      };
-      save();
-    }
-    window.clearInterval(handle);
-    timers.delete(id);
-  }, 700);
-}
-
 export function recoverStale() {
   const now = Date.now();
   let changed = false;
@@ -388,22 +317,6 @@ export function recoverStale() {
     }),
   };
   if (changed) save();
-}
-
-function buildVersion(projectId: string): Version {
-  const assets = projectAssets(projectId);
-  if (!assets[0]) throw err("NO_IMAGES", "No photos on this project.");
-  const mesh = meshFromSamples(assets[0].samples?.length ? assets[0].samples : fallbackSamples());
-  const label = assets[0].label || "object";
-  return {
-    id: uid("ver"),
-    projectId,
-    label,
-    material: { tint: "#d6d3d1", roughness: 0.55, metalness: 0.08 },
-    mesh,
-    createdAt: Date.now(),
-    note: "Estimated reconstruction. Hidden and unseen surfaces are inferred.",
-  };
 }
 
 export function saveMaterial(versionId: string, material: Material) {
@@ -573,57 +486,33 @@ function grayGrid(img: HTMLImageElement, size: number) {
   return gray;
 }
 
-function fallbackSamples() {
-  return new Array(64 * 64).fill(0.45);
-}
-
-function meshFromSamples(samples: number[]): MeshData {
-  const size = 64;
-  const gray = samples.length >= size * size ? samples : fallbackSamples();
-  const seg = 40;
-  const rings = 20;
-  const positions: number[] = [];
-  const indices: number[] = [];
-  const confidence: number[] = [];
-  const sample = (u: number, v: number) => {
-    const x = Math.min(size - 1, Math.max(0, Math.floor(((u + Math.PI) / (Math.PI * 2)) * (size - 1))));
-    const y = Math.min(size - 1, Math.max(0, Math.floor((v / Math.PI) * (size - 1))));
-    return gray[y * size + x] ?? 0.5;
-  };
-  const edgeAt = (u: number, v: number) => {
-    const d = 0.05;
-    const a = sample(u, v);
-    return Math.min(1, (Math.abs(a - sample(u + d, v)) + Math.abs(a - sample(u, v + d))) * 4);
-  };
-  for (let y = 0; y <= rings; y++) {
-    const v = (y / rings) * Math.PI;
-    for (let x = 0; x <= seg; x++) {
-      const u = (x / seg) * Math.PI * 2;
-      const lum = sample(u, v);
-      const e = edgeAt(u, v);
-      const r = 0.72 + lum * 0.38 + e * 0.08;
-      positions.push(Math.sin(v) * Math.cos(u) * r, Math.cos(v) * r * 0.92, Math.sin(v) * Math.sin(u) * r);
-      confidence.push(Math.min(1, 0.22 + e * 0.95));
-    }
+export function exportCheck(
+  format: ExportFormat,
+  units: Units,
+  meshStats?: { vertices: number; faces: number; hasTextures?: boolean; hasVertexColors?: boolean } | null,
+) {
+  const notes: { level: "pass" | "warning"; text: string }[] = [];
+  if (!meshStats) {
+    notes.push({ level: "warning", text: "Mesh geometry checks pending until the 3D model finishes loading." });
+  } else if (meshStats.faces < 100) {
+    notes.push({ level: "warning", text: `Mesh has only ${meshStats.faces} triangles — too coarse for production export.` });
+  } else {
+    notes.push({
+      level: meshStats.faces <= 100_000 ? "pass" : "warning",
+      text:
+        meshStats.faces <= 100_000
+          ? `${meshStats.faces.toLocaleString()} triangles — within Unity 100k budget.`
+          : `${meshStats.faces.toLocaleString()} triangles — exceeds Unity 100k budget (use LODs).`,
+    });
+    notes.push({
+      level: meshStats.faces <= 250_000 ? "pass" : "warning",
+      text:
+        meshStats.faces <= 250_000
+          ? `${meshStats.faces.toLocaleString()} triangles — within Unreal 250k budget.`
+          : `${meshStats.faces.toLocaleString()} triangles — exceeds Unreal 250k budget.`,
+    });
   }
-  const stride = seg + 1;
-  for (let y = 0; y < rings; y++) {
-    for (let x = 0; x < seg; x++) {
-      const a = y * stride + x;
-      const b = a + 1;
-      const c0 = a + stride;
-      const d = c0 + 1;
-      indices.push(a, c0, b, b, c0, d);
-    }
-  }
-  return { positions, indices, confidence };
-}
-
-export function exportCheck(format: ExportFormat, units: Units) {
-  const notes: { level: "pass" | "warning"; text: string }[] = [
-    { level: "pass", text: "Single closed-looking shell, suitable as a preview mesh." },
-    { level: "warning", text: "Scale is an estimate. Measure the real object before printing." },
-  ];
+  notes.push({ level: "warning", text: "Scale is an estimate. Measure the real object before printing." });
   if (format === "stl") notes.push({ level: "warning", text: "STL drops color and materials. Units are tagged as " + units + "." });
   if (format === "obj") notes.push({ level: "pass", text: "OBJ keeps the mesh. Materials are written as comments, not a full MTL." });
   if (format === "glb") notes.push({ level: "pass", text: "GLB is the best target for Unity, Unreal, and AR viewers." });

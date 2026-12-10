@@ -80,6 +80,9 @@ pip(
     "omegaconf==2.3.0",
     "einops==0.7.0",
     "Pillow>=10.0",
+    "xatlas",
+    "moderngl",
+    "fast-simplification",
 )
 
 # Clone TripoSR (idempotent)

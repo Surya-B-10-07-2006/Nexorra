@@ -17,6 +17,7 @@ import pytest
 os.environ.setdefault("WORKER_TOKEN", "test-worker-token-that-is-at-least-32-chars-long")
 os.environ.setdefault("DATABASE_URL", "postgresql://postgres:postgres@127.0.0.1:5432/nexorra")
 os.environ.setdefault("SUPABASE_URL", "https://test-project.supabase.co")
+os.environ.setdefault("NEXORRA_ALLOW_MOCK", "1")
 
 _RSA_PRIVATE_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 _RSA_PUBLIC_JWK = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(_RSA_PRIVATE_KEY.public_key()))

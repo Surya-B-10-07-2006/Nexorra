@@ -2,7 +2,8 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { Shell, useReady, useStudio } from "@/components/chrome";
 import { apiBaseUrl, apiFetch, apiToken, downloadServerExport, lastGpu } from "@/lib/api";
-import { pollJobUntilDone, resolveActiveJobId, type JobPollView, type MatchScore } from "@/lib/gpu-flow";
+import { resolveActiveJobId, watchJobWithRealtime, type JobPollView, type MatchScore } from "@/lib/gpu-flow";
+import { getSupabaseClient } from "@/lib/supabase";
 import {
   currentUser,
   exportCheck,
@@ -53,7 +54,18 @@ function ModelPage() {
   const [qualityReport, setQualityReport] = useState<QualityReport | null>(null);
   const mat = material ?? version?.material ?? { tint: "#d6d3d1", roughness: 0.55, metalness: 0.08 };
   const format: ExportFormat = user?.exportFormat ?? "glb";
-  const checks = exportCheck(format, user?.units ?? "cm");
+  const checks = exportCheck(
+    format,
+    user?.units ?? "cm",
+    meshStats
+      ? {
+          vertices: meshStats.vertexCount,
+          faces: meshStats.triangleCount,
+          hasTextures: meshStats.hasTexture,
+          hasVertexColors: meshStats.hasVertexColors,
+        }
+      : null,
+  );
   const siblings = version ? projectVersions(version.projectId) : [];
 
   const storedGpu = !version ? lastGpu() : null;
@@ -68,9 +80,27 @@ function ModelPage() {
       const headers = new Headers();
       const token = await apiToken();
       if (token) headers.set("Authorization", `Bearer ${token}`);
+
+      // Load low-LOD first if available for fast initial render, then swap to high-LOD model.glb
+      let highLoaded = false;
+      const lowPromise = fetch(`${apiBaseUrl()}/assets/${activeAssetId}/export/model_low.glb`, { headers })
+        .then(async (res) => {
+          if (!res.ok) return;
+          const lowBuf = await res.arrayBuffer();
+          if (!cancelled && !highLoaded && lowBuf.byteLength > 0) {
+            setGlbData(lowBuf);
+            setJobStatus("Low-LOD preview loaded — loading full model…");
+          }
+        })
+        .catch(() => {
+          // Optional LOD — fall back silently to high-LOD model.glb
+        });
+
       const response = await fetch(`${apiBaseUrl()}/assets/${activeAssetId}/model`, { headers });
       if (!response.ok) throw new Error(`Server GLB not ready (${response.status}).`);
       const buf = await response.arrayBuffer();
+      highLoaded = true;
+      await lowPromise;
       let parsedConfidence: Float32Array | null = null;
       try {
         const confRes = await fetch(`${apiBaseUrl()}/assets/${activeAssetId}/confidence`, { headers });
@@ -100,46 +130,48 @@ function ModelPage() {
       }
     }
 
-    const startedAt = Date.now();
-    async function pollAndLoad() {
+    let stopWatching: (() => void) | null = null;
+    if (!activeJobId) {
       setJobError("");
-      if (!activeJobId) {
-        try {
-          await loadGlb();
-        } catch (e) {
-          if (!cancelled) setJobError(e instanceof Error ? e.message : "Could not load GLB.");
-        }
-        return;
+      void loadGlb().catch((e) => {
+        if (!cancelled) setJobError(e instanceof Error ? e.message : "Could not load GLB.");
+      });
+    } else {
+      setJobError("");
+      let supabaseClient = null;
+      try {
+        supabaseClient = getSupabaseClient();
+      } catch {
+        supabaseClient = null;
       }
-
-      await pollJobUntilDone({
-        fetchJob: async () => {
-          const view = (await apiFetch(`/jobs/${activeJobId}`)) as JobPollView;
+      stopWatching = watchJobWithRealtime({
+        jobId: activeJobId,
+        supabaseClient,
+        fetchJob: async () => (await apiFetch(`/jobs/${activeJobId}`)) as JobPollView,
+        loadGlb,
+        onUpdate: (view, elapsed) => {
           if (!cancelled) {
             setLiveStage(view.stage);
             setLivePercent(view.percent);
             setLiveState(view.status);
-            setElapsedMs(Date.now() - startedAt);
+            setElapsedMs(elapsed);
             if (view.match_score) {
               setMatchScore(view.match_score);
             }
           }
-          return view;
         },
-        loadGlb,
         onStatus: (status) => {
           if (!cancelled) setJobStatus(status);
         },
         onError: (err) => {
           if (!cancelled) setJobError(err);
         },
-        isCancelled: () => cancelled,
       });
     }
 
-    void pollAndLoad();
     return () => {
       cancelled = true;
+      stopWatching?.();
     };
   }, [activeAssetId, activeJobId]);
 

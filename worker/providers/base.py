@@ -15,6 +15,8 @@ class GeneratedMesh:
     stl_bytes: bytes
     vertex_count: int
     bounds: list | None = None
+    lod_med_bytes: bytes | None = None
+    lod_low_bytes: bytes | None = None
 
 
 class ImageTo3DProvider(ABC):

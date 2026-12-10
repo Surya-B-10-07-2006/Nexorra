@@ -98,11 +98,151 @@ def _refine_mesh(mesh: Any, smooth_iterations: int) -> Any:
     return mesh
 
 
-def _export_glb_with_texture(mesh: Any, path: Path, texture_resolution: int, source_image: Any | None) -> bytes:
-    """Export GLB preserving vertex colors or baking a UV texture from the source image."""
-    try:
-        import trimesh
+def _dilate_rgba_seams(rgba: Any, iterations: int = 4) -> Any:
+    """Fill transparent UV gutter pixels with nearest opaque neighbor colors."""
+    import numpy as np
 
+    out = rgba.copy()
+    for _ in range(iterations):
+        mask = out[:, :, 3] == 0
+        if not np.any(mask):
+            break
+        acc = np.zeros((out.shape[0], out.shape[1], 3), dtype=np.float32)
+        cnt = np.zeros((out.shape[0], out.shape[1]), dtype=np.float32)
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            shifted = np.roll(np.roll(out, dy, axis=0), dx, axis=1)
+            valid = shifted[:, :, 3] > 0
+            acc += shifted[:, :, :3].astype(np.float32) * valid[:, :, None]
+            cnt += valid.astype(np.float32)
+        fill = mask & (cnt > 0)
+        if not np.any(fill):
+            break
+        out[fill, :3] = np.clip(acc[fill] / cnt[fill, None], 0, 255).astype(np.uint8)
+        out[fill, 3] = 255
+    return out
+
+
+def _bake_uv_texture(mesh: Any, texture_resolution: int = 1024) -> Any | None:
+    """Bake vertex colors into a UV texture atlas using xatlas and moderngl.
+
+    Returns a new Trimesh with TextureVisuals + PBRMaterial, or None if
+    xatlas/moderngl cannot be imported or no GL context is available.
+    """
+    try:
+        import moderngl
+        import xatlas
+    except ImportError as exc:
+        logger.warning("UV texture baking skipped (missing dependency: %s); falling back to vertex colors", exc)
+        return None
+
+    try:
+        import numpy as np
+        import trimesh
+        from PIL import Image
+    except ImportError as exc:
+        logger.warning("UV texture baking skipped (missing mesh/image dependency: %s); falling back to vertex colors", exc)
+        return None
+
+    vc = getattr(getattr(mesh, "visual", None), "vertex_colors", None)
+    if vc is None or len(vc) != len(mesh.vertices) or len(mesh.faces) == 0:
+        logger.warning("UV texture baking skipped (no valid vertex colors); falling back to vertex colors")
+        return None
+
+    ctx = None
+    try:
+        try:
+            ctx = moderngl.create_standalone_context()
+        except Exception:
+            ctx = moderngl.create_standalone_context(backend="egl")
+    except Exception as exc:
+        logger.warning("UV texture baking skipped (no GL context available: %s); falling back to vertex colors", exc)
+        return None
+
+    try:
+        size = max(256, int(texture_resolution or 1024))
+        verts = np.asarray(mesh.vertices, dtype=np.float32)
+        faces = np.asarray(mesh.faces, dtype=np.uint32)
+        colors_rgb = np.asarray(vc[:, :3], dtype=np.float32)
+        if colors_rgb.max() > 1.0:
+            colors_rgb = colors_rgb / 255.0
+
+        vmapping, indices, uvs = xatlas.parametrize(verts, faces)
+        mapped_colors = colors_rgb[vmapping]
+
+        v_data = np.hstack([uvs.astype(np.float32), mapped_colors.astype(np.float32)]).tobytes()
+        i_data = np.asarray(indices, dtype=np.uint32).tobytes()
+
+        prog = ctx.program(
+            vertex_shader="""
+                #version 330
+                in vec2 in_uv;
+                in vec3 in_color;
+                out vec3 v_color;
+                void main() {
+                    gl_Position = vec4(in_uv * 2.0 - 1.0, 0.0, 1.0);
+                    v_color = in_color;
+                }
+            """,
+            fragment_shader="""
+                #version 330
+                in vec3 v_color;
+                out vec4 f_color;
+                void main() {
+                    f_color = vec4(v_color, 1.0);
+                }
+            """,
+        )
+        vbo = ctx.buffer(v_data)
+        ibo = ctx.buffer(i_data)
+        vao = ctx.vertex_array(prog, [(vbo, "2f 3f", "in_uv", "in_color")], index_buffer=ibo)
+        tex = ctx.texture((size, size), 4)
+        fbo = ctx.framebuffer(color_attachments=[tex])
+        fbo.use()
+        ctx.viewport = (0, 0, size, size)
+        ctx.clear(0.0, 0.0, 0.0, 0.0)
+        vao.render(moderngl.TRIANGLES)
+
+        raw = fbo.read(components=4)
+        rgba = np.frombuffer(raw, dtype=np.uint8).reshape((size, size, 4))
+        rgba = np.flipud(rgba)
+        rgba = _dilate_rgba_seams(rgba)
+        atlas_img = Image.fromarray(rgba[:, :, :3], mode="RGB")
+
+        fbo.release()
+        tex.release()
+        vao.release()
+        ibo.release()
+        vbo.release()
+        prog.release()
+
+        material = trimesh.visual.material.PBRMaterial(
+            baseColorTexture=atlas_img,
+            metallicFactor=0.05,
+            roughnessFactor=0.65,
+        )
+        visual = trimesh.visual.TextureVisuals(uv=uvs.astype(np.float32), material=material)
+        baked = trimesh.Trimesh(
+            vertices=verts[vmapping],
+            faces=indices,
+            visual=visual,
+            process=False,
+        )
+        logger.info("Baked %dx%d UV texture atlas via xatlas + moderngl (%d UV vertices)", size, size, len(uvs))
+        return baked
+    except Exception as exc:
+        logger.warning("UV texture baking failed (%s); falling back to vertex colors", exc)
+        return None
+    finally:
+        if ctx is not None:
+            try:
+                ctx.release()
+            except Exception:
+                pass
+
+
+def _export_glb_with_texture(mesh: Any, path: Path, texture_resolution: int, source_image: Any | None) -> bytes:
+    """Export GLB with baked UV texture atlas (1024px default), falling back to vertex colors."""
+    try:
         # If mesh already has a texture material, export directly
         if hasattr(mesh, "visual") and hasattr(mesh.visual, "material"):
             mat = mesh.visual.material
@@ -110,7 +250,12 @@ def _export_glb_with_texture(mesh: Any, path: Path, texture_resolution: int, sou
                 mesh.export(str(path))
                 return path.read_bytes()
 
-        # Vertex colors: export directly — Three.js reads COLOR_0
+        baked = _bake_uv_texture(mesh, texture_resolution=texture_resolution or 1024)
+        if baked is not None:
+            baked.export(str(path))
+            return path.read_bytes()
+
+        # Vertex colors fallback: export directly — Three.js reads COLOR_0
         if hasattr(mesh, "visual") and hasattr(mesh.visual, "vertex_colors"):
             vc = mesh.visual.vertex_colors
             if vc is not None and len(vc) == len(mesh.vertices):
@@ -123,6 +268,40 @@ def _export_glb_with_texture(mesh: Any, path: Path, texture_resolution: int, sou
     # Fallback: plain export
     mesh.export(str(path))
     return path.read_bytes()
+
+
+def _decimate_lod_glb(
+    mesh: Any,
+    face_ratio: float,
+    path: Path,
+    texture_resolution: int,
+    source_image: Any | None,
+) -> bytes | None:
+    """Create a decimated LOD GLB using trimesh quadric decimation (fast-simplification).
+
+    Returns None if decimation fails or produces a degenerate mesh, so LODs are
+    safely skipped while keeping the full-resolution GLB.
+    """
+    try:
+        faces = getattr(mesh, "faces", None)
+        if faces is None or len(faces) < 12:
+            return None
+        target_faces = max(4, int(round(len(faces) * face_ratio)))
+        if target_faces >= len(faces):
+            return None
+        try:
+            decimated = mesh.simplify_quadric_decimation(face_count=target_faces)
+        except TypeError:
+            decimated = mesh.simplify_quadric_decimation(1.0 - face_ratio)
+        if getattr(decimated, "faces", None) is None or len(decimated.faces) < 4:
+            return None
+        data = _export_glb_with_texture(decimated, path, texture_resolution, source_image)
+        if len(data) < 20 or data[:4] != b"glTF":
+            return None
+        return data
+    except Exception as exc:
+        logger.warning("LOD decimation (ratio=%.2f) skipped: %s", face_ratio, exc)
+        return None
 
 
 class TripoSRProvider(ImageTo3DProvider):
@@ -274,6 +453,8 @@ class TripoSRProvider(ImageTo3DProvider):
         glb_bytes = _export_glb_with_texture(mesh, glb_path, texture_resolution, rgb_img)
         mesh.export(str(obj_path))
         mesh.export(str(stl_path))
+        lod_med_bytes = _decimate_lod_glb(mesh, 0.30, work / "model_med.glb", texture_resolution, rgb_img)
+        lod_low_bytes = _decimate_lod_glb(mesh, 0.10, work / "model_low.glb", texture_resolution, rgb_img)
         export_ms = round((time.perf_counter() - t_exp) * 1000.0, 1)
 
         # Validate exported GLB is non-empty and has correct magic
@@ -290,6 +471,8 @@ class TripoSRProvider(ImageTo3DProvider):
             stl_bytes=stl_path.read_bytes(),
             vertex_count=v_count,
             bounds=bounds,
+            lod_med_bytes=lod_med_bytes,
+            lod_low_bytes=lod_low_bytes,
         )
 
 

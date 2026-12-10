@@ -17,6 +17,10 @@ import {
   resolveActiveJobId,
   shouldRenderBrowserEstimate,
   STUDIO_STAGES,
+  watchJobWithRealtime,
+  type JobPollView,
+  type RealtimeChannelLike,
+  type RealtimeClientLike,
 } from "./gpu-flow.ts";
 
 describe("dashboard GPU navigation", () => {
@@ -213,5 +217,169 @@ describe("best input selection & input warnings", () => {
     assert.ok(warnings.some((w) => w.includes("Several objects")));
     assert.ok(warnings.some((w) => w.includes("Busy background")));
     assert.ok(warnings.some((w) => w.includes("Use one centered object on a plain background with even light.")));
+  });
+});
+
+describe("realtime job subscription and polling fallback", () => {
+  it("subscribes to job-<id>, updates stage/percent immediately, and unsubscribes on cleanup", async () => {
+    let channelName = "";
+    let changeHandler: ((payload: { new?: Record<string, unknown> | null }) => void) | undefined;
+    let statusCb: ((status: string) => void) | undefined;
+    let unsubscribed = false;
+    let removed = false;
+    let fetchCalls = 0;
+    let loadCalls = 0;
+    const updates: Array<{ stage: string; percent: number }> = [];
+
+    const fakeChannel: RealtimeChannelLike = {
+      on(_type, _filter, cb) {
+        changeHandler = cb;
+        return fakeChannel;
+      },
+      subscribe(cb) {
+        statusCb = cb;
+        cb?.("SUBSCRIBED");
+        return fakeChannel;
+      },
+      unsubscribe() {
+        unsubscribed = true;
+      },
+    };
+    const fakeSupabase: RealtimeClientLike = {
+      channel(name) {
+        channelName = name;
+        return fakeChannel;
+      },
+      removeChannel() {
+        removed = true;
+      },
+    };
+
+    const stop = watchJobWithRealtime({
+      jobId: "job-123",
+      supabaseClient: fakeSupabase,
+      fetchJob: async () => {
+        fetchCalls += 1;
+        return { status: "running", stage: "queued", percent: 0 };
+      },
+      loadGlb: async () => {
+        loadCalls += 1;
+      },
+      onUpdate: (view) => updates.push({ stage: view.stage, percent: view.percent }),
+      onStatus: () => {},
+      onError: () => {},
+      sleep: () => new Promise((r) => setTimeout(r, 25)),
+    });
+
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(channelName, "job-job-123");
+    assert.ok(statusCb);
+    assert.ok(changeHandler);
+    assert.equal(fetchCalls, 1);
+
+    const emit = changeHandler as (payload: { new?: Record<string, unknown> | null }) => void;
+    emit({ new: { status: "running", stage: "generating", percent: 55 } });
+    await new Promise((r) => setTimeout(r, 5));
+    assert.deepEqual(updates[updates.length - 1], { stage: "generating", percent: 55 });
+
+    emit({ new: { status: "done", stage: "uploading", percent: 100 } });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(loadCalls, 1);
+
+    stop();
+    assert.equal(unsubscribed, true);
+    assert.equal(removed, true);
+  });
+
+  it("falls back to polling when realtime subscription is not SUBSCRIBED", async () => {
+    let fetchCalls = 0;
+    let loadCalls = 0;
+    const sleeps: number[] = [];
+
+    const fakeChannel: RealtimeChannelLike = {
+      on() {
+        return fakeChannel;
+      },
+      subscribe(cb) {
+        cb?.("CHANNEL_ERROR");
+        return fakeChannel;
+      },
+      unsubscribe() {},
+    };
+    const fakeSupabase: RealtimeClientLike = {
+      channel() {
+        return fakeChannel;
+      },
+    };
+
+    let clock = 0;
+    const stop = watchJobWithRealtime({
+      jobId: "job-456",
+      supabaseClient: fakeSupabase,
+      fetchJob: async (): Promise<JobPollView> => {
+        fetchCalls += 1;
+        if (fetchCalls < 3) {
+          return { status: "running", stage: "generating", percent: fetchCalls * 20 };
+        }
+        return { status: "done", stage: "uploading", percent: 100 };
+      },
+      loadGlb: async () => {
+        loadCalls += 1;
+      },
+      onStatus: () => {},
+      onError: () => {},
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+      },
+      now: () => clock,
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    stop();
+
+    assert.equal(fetchCalls, 3);
+    assert.equal(loadCalls, 1);
+    assert.deepEqual(sleeps, [POLL_FAST_INTERVAL_MS, POLL_FAST_INTERVAL_MS]);
+  });
+});
+
+describe("footer, public routes, and tech logos", () => {
+  it("footer removes old links, includes all 6 sitemap links with TanStack Link, and renders copyright", () => {
+    const footerSrc = readFileSync(join(process.cwd(), "src/components/footer.tsx"), "utf8");
+    assert.equal(footerSrc.includes("README"), false);
+    assert.equal(footerSrc.includes("Security notes"), false);
+    assert.equal(footerSrc.includes("GitHub"), false);
+    assert.ok(footerSrc.includes("Explore"));
+    assert.ok(footerSrc.includes("Legal &amp; Trust") || footerSrc.includes("Legal & Trust"));
+    assert.ok(footerSrc.includes("new Date().getFullYear()"));
+    assert.ok(footerSrc.includes("<Link"));
+    for (const route of ["/", "/dashboard", "/services", "/faq", "/privacy", "/terms"]) {
+      assert.ok(footerSrc.includes(`"${route}"`), `Expected footer to link to ${route}`);
+    }
+  });
+
+  it("public routes services.tsx, faq.tsx, privacy.tsx, and terms.tsx exist", () => {
+    for (const file of ["services.tsx", "faq.tsx", "privacy.tsx", "terms.tsx"]) {
+      const src = readFileSync(join(process.cwd(), "src/routes", file), "utf8");
+      assert.ok(src.includes("Footer"), `${file} should render shared Footer`);
+      assert.ok(src.includes("Navbar"), `${file} should render shared Navbar`);
+    }
+  });
+
+  it("all 8 tech logo images exist in public/tech/", () => {
+    for (const logo of [
+      "react.png",
+      "threejs.png",
+      "tanstack.png",
+      "tailwind.png",
+      "supabase.png",
+      "fastapi.png",
+      "triposr.png",
+      "openclip.png",
+    ]) {
+      const buf = readFileSync(join(process.cwd(), "public/tech", logo));
+      assert.ok(buf.length > 100, `${logo} should be a non-empty image`);
+    }
   });
 });

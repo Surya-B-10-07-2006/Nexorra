@@ -1,4 +1,4 @@
-import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { AlertCircle, CheckCircle2, Eye, EyeOff, Loader2, Lock, Mail, User } from "lucide-react";
 import { lazy, Suspense, useMemo, useState } from "react";
 import { z } from "zod";
@@ -168,7 +168,9 @@ function Login() {
             </Suspense>
           </div>
           <div className="border-t border-border bg-surface/90 p-6 backdrop-blur-md">
-            <p className="text-xs font-semibold uppercase tracking-wider text-primary">Nexorra Studio</p>
+            <Link to="/" className="text-xs font-semibold uppercase tracking-wider text-primary hover:underline">
+              Nexorra Studio
+            </Link>
             <h2 className="mt-1 text-xl font-semibold text-fg">
               From Reality to 3D. From Imagination to Production.
             </h2>

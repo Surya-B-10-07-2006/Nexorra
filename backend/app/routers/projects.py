@@ -47,22 +47,62 @@ def _inspect_image(data: bytes) -> tuple[int, int] | None:
 
 
 def quality_for(data: bytes, width: int, height: int) -> dict:
+    from PIL import ImageFilter, ImageStat
+
     short_side = min(width, height)
     resolution = min(100, int(short_side / 512 * 65)) if short_side < 512 else min(100, short_side // 20)
+
+    blur = 50
+    lighting = 50
+    glare = 50
+    framing = 50
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            gray = img.convert("L")
+            gray.thumbnail((256, 256))
+            w, h = gray.size
+            # Lighting: ideal mean luminance around 110-165
+            mean_lum = ImageStat.Stat(gray).mean[0]
+            lighting = max(10, min(100, int(round(100 - abs(mean_lum - 135) * 0.75))))
+            # Blur: edge energy via FIND_EDGES std dev
+            edges = gray.filter(ImageFilter.FIND_EDGES)
+            edge_std = ImageStat.Stat(edges).stddev[0]
+            blur = max(10, min(100, int(round(edge_std * 2.2))))
+            # Glare: fraction of near-white pixels (>= 248)
+            hist = gray.histogram()
+            total_px = max(1, w * h)
+            blown = sum(hist[248:]) / total_px
+            glare = max(10, min(100, int(round(100 - blown * 350))))
+            # Framing: center quarter contrast vs whole-image contrast
+            cw, ch = max(4, w // 2), max(4, h // 2)
+            cx0, cy0 = (w - cw) // 2, (h - ch) // 2
+            center_std = ImageStat.Stat(gray.crop((cx0, cy0, cx0 + cw, cy0 + ch))).stddev[0]
+            full_std = max(1.0, ImageStat.Stat(gray).stddev[0])
+            framing = max(20, min(100, int(round(min(1.4, center_std / full_std) * 70))))
+    except (UnidentifiedImageError, OSError, ValueError):
+        pass
+
+    total = int(round(resolution * 0.25 + blur * 0.25 + lighting * 0.2 + glare * 0.15 + framing * 0.15))
     tips = []
     if short_side < 512:
         tips.append(f"Low resolution: {width}×{height}, results may be less detailed")
     elif short_side < 1024:
         tips.append("A higher-resolution shot will help surface detail.")
+    if blur < 40:
+        tips.append("Image looks soft or out of focus; sharper edges improve reconstruction.")
+    if glare < 60:
+        tips.append("Strong highlights detected; diffuse lighting reduces texture washout.")
+    if lighting < 45:
+        tips.append("Uneven or dim exposure; even front lighting helps surface detail.")
     if not tips:
-        tips.append("Bytes and size look usable. A second angle still helps unseen sides.")
+        tips.append("Sharpness, lighting, and resolution look usable.")
     return {
-        "blur": 70,
-        "lighting": 70,
-        "glare": 70,
+        "blur": blur,
+        "lighting": lighting,
+        "glare": glare,
         "resolution": resolution,
-        "framing": 60,
-        "total": int(resolution * 0.4 + 60),
+        "framing": framing,
+        "total": total,
         "tips": tips,
         "bytes": len(data),
     }

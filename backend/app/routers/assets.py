@@ -128,6 +128,8 @@ def _file(request: Request, asset_id: str, filename: str) -> Response:
         raise APIError(404, "OUTPUT_NOT_FOUND", f"{filename} was not stored.", {"asset_id": asset_id})
     media = {
         "model.glb": "model/gltf-binary",
+        "model_med.glb": "model/gltf-binary",
+        "model_low.glb": "model/gltf-binary",
         "model.obj": "text/plain",
         "model.stl": "model/stl",
         "mask.png": "image/png",

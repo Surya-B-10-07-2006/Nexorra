@@ -36,7 +36,7 @@ const NAV_ITEMS = [
 
 const SIDEBAR_COLLAPSED_KEY = "nexorra.sidebarCollapsed";
 
-function LogoMark() {
+export function LogoMark() {
   return (
     <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-primary/15 text-primary ring-1 ring-primary/30">
       <svg viewBox="0 0 24 24" className="h-4 w-4" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
@@ -81,7 +81,7 @@ export function Navbar({
             </button>
           ) : null}
           <Link
-            to={user ? "/dashboard" : "/"}
+            to="/"
             className="inline-flex items-center gap-2.5 font-display text-lg font-semibold text-fg transition-opacity hover:opacity-90"
           >
             <LogoMark />
@@ -293,7 +293,7 @@ export function Shell({ children }: { children: ReactNode }) {
           }`}
         >
           <div className="flex h-16 items-center justify-between border-b border-border px-4">
-            <Link to="/dashboard" className="inline-flex items-center gap-2.5 font-display text-lg font-semibold text-fg">
+            <Link to="/" className="inline-flex items-center gap-2.5 font-display text-lg font-semibold text-fg">
               <LogoMark />
               <span>Nexorra</span>
             </Link>

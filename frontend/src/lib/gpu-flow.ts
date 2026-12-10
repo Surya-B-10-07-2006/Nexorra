@@ -93,6 +93,159 @@ export async function pollJobUntilDone(opts: {
   }
 }
 
+export interface RealtimeChannelLike {
+  on(
+    type: "postgres_changes",
+    filter: {
+      event: "*";
+      schema: string;
+      table: string;
+      filter?: string;
+    },
+    callback: (payload: { new?: Record<string, unknown> | null }) => void
+  ): any;
+  subscribe(callback?: (status: any) => void): any;
+  unsubscribe?: () => any;
+}
+
+export interface RealtimeClientLike {
+  channel(name: string): RealtimeChannelLike;
+  removeChannel?: (channel: any) => any;
+}
+
+function parseRealtimeJobRow(row: Record<string, unknown>): JobPollView {
+  return {
+    status: String(row.status ?? "queued"),
+    stage: String(row.stage ?? "queued"),
+    percent: typeof row.percent === "number" ? row.percent : Number(row.percent ?? 0),
+    error: typeof row.error === "string" ? row.error : undefined,
+    match_score: (row.match_score as MatchScore | null | undefined) ?? undefined,
+  };
+}
+
+/**
+ * Subscribe to Supabase Realtime updates on `public.jobs` (`job-<id>`),
+ * falling back to 2s–4s polling whenever the channel is not `SUBSCRIBED`.
+ * Returns an unsubscribe/cleanup function for useEffect unmount.
+ */
+export function watchJobWithRealtime(opts: {
+  jobId: string;
+  supabaseClient?: RealtimeClientLike | null;
+  fetchJob: () => Promise<JobPollView>;
+  loadGlb: () => Promise<void>;
+  onUpdate?: (view: JobPollView, elapsedMs: number) => void;
+  onStatus: (status: string) => void;
+  onError: (error: string) => void;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  maxDurationMs?: number;
+}): () => void {
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const now = opts.now ?? (() => Date.now());
+  const maxDurationMs = opts.maxDurationMs ?? POLL_MAX_DURATION_MS;
+  const startedAt = now();
+
+  let cancelled = false;
+  let settled = false;
+  let subscribed = false;
+  let channel: RealtimeChannelLike | null = null;
+
+  async function handleView(view: JobPollView) {
+    if (cancelled || settled) return;
+    const elapsed = Math.max(0, now() - startedAt);
+    opts.onUpdate?.(view, elapsed);
+    opts.onStatus(`${view.stage} · ${view.percent}% · ${view.status} · ${formatElapsed(elapsed)}`);
+    if (view.status === "done") {
+      settled = true;
+      try {
+        await opts.loadGlb();
+      } catch (e) {
+        if (!cancelled) {
+          opts.onError(e instanceof Error ? e.message : "Could not load GLB.");
+        }
+      }
+      return;
+    }
+    if (view.status === "failed") {
+      settled = true;
+      opts.onError(`Failed at stage "${view.stage}": ${view.error || "Worker job failed."}`);
+    }
+  }
+
+  if (opts.supabaseClient) {
+    try {
+      channel = opts.supabaseClient
+        .channel(`job-${opts.jobId}`)
+        .on(
+          "postgres_changes",
+          {
+            event: "*",
+            schema: "public",
+            table: "jobs",
+            filter: `id=eq.${opts.jobId}`,
+          },
+          (payload) => {
+            if (!payload?.new || cancelled || settled) return;
+            void handleView(parseRealtimeJobRow(payload.new));
+          }
+        )
+        .subscribe((status: string) => {
+          subscribed = status === "SUBSCRIBED";
+        });
+    } catch {
+      subscribed = false;
+      channel = null;
+    }
+  }
+
+  async function loop() {
+    let first = true;
+    while (!cancelled && !settled) {
+      if (first || !subscribed) {
+        first = false;
+        try {
+          const view = await opts.fetchJob();
+          await handleView(view);
+        } catch (e) {
+          if (!cancelled && !settled) {
+            settled = true;
+            opts.onError(e instanceof Error ? e.message : "Could not poll job.");
+          }
+          return;
+        }
+        if (cancelled || settled) return;
+      }
+
+      if (now() - startedAt >= maxDurationMs) {
+        if (!settled) {
+          opts.onStatus("Still running. Reload this page or open it from History.");
+        }
+        return;
+      }
+
+      await sleep(pollIntervalMs(now() - startedAt));
+    }
+  }
+
+  void loop();
+
+  return () => {
+    cancelled = true;
+    if (channel) {
+      try {
+        channel.unsubscribe?.();
+      } catch {
+        // ignore unsubscribe errors on teardown
+      }
+      try {
+        opts.supabaseClient?.removeChannel?.(channel);
+      } catch {
+        // ignore removeChannel errors on teardown
+      }
+    }
+  };
+}
+
 export const STUDIO_STAGES = [
   "Image Analysis",
   "Segmentation",
