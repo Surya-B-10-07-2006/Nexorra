@@ -23,12 +23,18 @@ def create_pool(
     min_size: int = 1,
     max_size: int = 10,
     open_pool: bool = True,
+    timeout: float | None = None,
+    max_idle: float | None = None,
 ) -> ConnectionPool:
     """Create a psycopg3 ConnectionPool configured for dict rows and Supabase poolers."""
+    pool_timeout = timeout if timeout is not None else float(os.environ.get("DB_POOL_TIMEOUT", "15"))
+    pool_max_idle = max_idle if max_idle is not None else float(os.environ.get("DB_POOL_MAX_IDLE", "300"))
     return ConnectionPool(
         conninfo=database_url,
         min_size=min_size,
         max_size=max_size,
+        timeout=pool_timeout,
+        max_idle=pool_max_idle,
         kwargs={
             "row_factory": dict_row,
             # Disable server-side prepared statements for compatibility with Supabase Transaction pooler.

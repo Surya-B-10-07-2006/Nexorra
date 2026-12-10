@@ -21,7 +21,6 @@ from providers import (
     DEFAULT_MODEL_BACKEND,
     GeneratedMesh,
     ImageTo3DProvider,
-    StableFast3DProvider,
     TripoSRProvider,
     active_backend_name,
     get_provider,
@@ -68,19 +67,13 @@ def _sample_png() -> bytes:
     return buf.getvalue()
 
 
-def test_default_backend_is_triposr_and_sf3d_disabled(monkeypatch):
+def test_default_backend_is_triposr(monkeypatch):
     monkeypatch.delenv("MODEL_BACKEND", raising=False)
-    monkeypatch.delenv("SF3D_ENABLED", raising=False)
     assert DEFAULT_MODEL_BACKEND == "triposr"
     assert active_backend_name() == "triposr"
-    assert set(registered_providers()) >= {"triposr", "sf3d"}
+    assert "triposr" in registered_providers()
+    assert "sf3d" not in registered_providers()
     assert isinstance(get_provider("triposr"), TripoSRProvider)
-
-    with pytest.raises(RuntimeError, match="disabled"):
-        get_provider("sf3d")
-
-    monkeypatch.setenv("SF3D_ENABLED", "1")
-    assert isinstance(get_provider("sf3d"), StableFast3DProvider)
 
     with pytest.raises(ValueError, match="Unsupported MODEL_BACKEND"):
         get_provider("nonexistent_model")

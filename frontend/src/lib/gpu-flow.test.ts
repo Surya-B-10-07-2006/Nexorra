@@ -396,4 +396,12 @@ describe("footer, public routes, and tech logos", () => {
     assert.ok(indexSrc.includes("[...TECH_LOGOS, ...TECH_LOGOS]"));
     assert.ok(indexSrc.includes("`${name} logo`"));
   });
+
+  it("model.tsx loads model_low.glb sequentially before model.glb", () => {
+    const modelSrc = readFileSync(join(process.cwd(), "src/routes/model.tsx"), "utf8");
+    const lowIdx = modelSrc.indexOf("export/model_low.glb");
+    const highIdx = modelSrc.indexOf("/assets/${activeAssetId}/model`");
+    assert.ok(lowIdx > -1 && highIdx > -1 && lowIdx < highIdx);
+    assert.equal(modelSrc.includes("lowPromise"), false);
+  });
 });

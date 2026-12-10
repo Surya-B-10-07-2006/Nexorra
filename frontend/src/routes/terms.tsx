@@ -54,7 +54,7 @@ function TermsPage() {
             <h2 className="text-base font-semibold text-fg">5. Contact</h2>
             <p className="mt-1.5">
               Questions about these terms can be sent to{" "}
-              <span className="font-mono text-fg">[CONTACT_EMAIL_PLACEHOLDER]</span>.
+              <span className="font-mono text-fg">&lt;YOUR_EMAIL&gt;</span>.
             </p>
           </section>
         </div>

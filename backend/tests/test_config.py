@@ -77,3 +77,19 @@ def test_stub_does_not_replace_existing_auth_uid(pg_pool):
     assert marker_body in (row.get("prosrc") or ""), (
         f"auth.uid() body was replaced by the stub. Got: {row}"
     )
+
+
+def test_create_pool_timeout_and_max_idle_defaults_and_env(monkeypatch):
+    from app.db import create_pool
+
+    monkeypatch.delenv("DB_POOL_TIMEOUT", raising=False)
+    monkeypatch.delenv("DB_POOL_MAX_IDLE", raising=False)
+    pool = create_pool("postgresql://postgres:pw@localhost:5432/nexorra_test", open_pool=False)
+    assert pool.timeout == 15.0
+    assert pool.max_idle == 300.0
+
+    monkeypatch.setenv("DB_POOL_TIMEOUT", "22.5")
+    monkeypatch.setenv("DB_POOL_MAX_IDLE", "120")
+    pool2 = create_pool("postgresql://postgres:pw@localhost:5432/nexorra_test", open_pool=False)
+    assert pool2.timeout == 22.5
+    assert pool2.max_idle == 120.0

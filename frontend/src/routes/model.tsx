@@ -81,26 +81,23 @@ function ModelPage() {
       const token = await apiToken();
       if (token) headers.set("Authorization", `Bearer ${token}`);
 
-      // Load low-LOD first if available for fast initial render, then swap to high-LOD model.glb
-      let highLoaded = false;
-      const lowPromise = fetch(`${apiBaseUrl()}/assets/${activeAssetId}/export/model_low.glb`, { headers })
-        .then(async (res) => {
-          if (!res.ok) return;
-          const lowBuf = await res.arrayBuffer();
-          if (!cancelled && !highLoaded && lowBuf.byteLength > 0) {
+      // Load low-LOD first if available for fast initial render, then sequentially load high-LOD model.glb
+      try {
+        const lowRes = await fetch(`${apiBaseUrl()}/assets/${activeAssetId}/export/model_low.glb`, { headers });
+        if (lowRes.ok) {
+          const lowBuf = await lowRes.arrayBuffer();
+          if (!cancelled && lowBuf.byteLength > 0) {
             setGlbData(lowBuf);
             setJobStatus("Low-LOD preview loaded — loading full model…");
           }
-        })
-        .catch(() => {
-          // Optional LOD — fall back silently to high-LOD model.glb
-        });
+        }
+      } catch {
+        // Optional LOD — skip and load high-LOD model.glb
+      }
 
       const response = await fetch(`${apiBaseUrl()}/assets/${activeAssetId}/model`, { headers });
       if (!response.ok) throw new Error(`Server GLB not ready (${response.status}).`);
       const buf = await response.arrayBuffer();
-      highLoaded = true;
-      await lowPromise;
       let parsedConfidence: Float32Array | null = null;
       try {
         const confRes = await fetch(`${apiBaseUrl()}/assets/${activeAssetId}/confidence`, { headers });

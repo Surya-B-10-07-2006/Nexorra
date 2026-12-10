@@ -5,14 +5,12 @@ from __future__ import annotations
 import os
 
 from .base import ImageTo3DProvider
-from .sf3d import StableFast3DProvider
 from .triposr import TripoSRProvider
 
 DEFAULT_MODEL_BACKEND = "triposr"
 
 _REGISTRY: dict[str, type[ImageTo3DProvider]] = {
     "triposr": TripoSRProvider,
-    "sf3d": StableFast3DProvider,
 }
 
 _INSTANCES: dict[str, ImageTo3DProvider] = {}

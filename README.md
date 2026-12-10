@@ -15,6 +15,7 @@ Nexorra is a 3D asset generation studio that turns a single object photo into an
 - **Single-photo input:** Occluded sides (such as the back of an object or deep interior cavities) are AI-inferred rather than directly observed.
 - **No real-world scale:** Reconstructed meshes use normalized coordinates; measure the physical object before 3D printing or AR placement.
 - **GPU dependency:** Real reconstruction requires an active GPU worker (`TripoSR` / `rembg` / `OpenCLIP`). The local mock pipeline is gated behind `NEXORRA_ALLOW_MOCK=1` for tests and CI only.
+- **Single-process rate limiting:** Rate limiting is per server process, which is fine for a single instance.
 
 ---
 
@@ -63,7 +64,7 @@ Nexorra/
 │   └── tests/                 # pytest suite (CI runs against requirements-dev.txt)
 └── worker/                    # Asynchronous GPU reconstruction worker
     ├── nexorra_worker.py      # Poll loop, preprocessing, confidence, quality report, upload
-    ├── providers/             # ImageTo3DProvider interface, factory, TripoSRProvider, SF3D (disabled)
+    ├── providers/             # ImageTo3DProvider interface, factory, TripoSRProvider
     ├── evaluation/            # Quality benchmarking helpers
     ├── build_notebook.py      # Generates colab_worker.ipynb
     ├── colab_worker.ipynb     # GPU worker notebook for Kaggle / Colab
@@ -91,7 +92,7 @@ Copy `.env.example` to `.env` at the repo root (and `frontend/.env.local` with `
 | `WORKER_TOKEN` | Backend / Worker | Shared secret (32+ characters) for `/api/internal/*` |
 | `CORS_ORIGINS` | Backend | Comma-separated allowed frontend origins |
 | `PUBLIC_BACKEND_URL` | Worker | HTTPS tunnel URL pointing to port `8000` |
-| `MODEL_BACKEND` | Worker | `triposr` (default); `sf3d` is disabled unless `NEXORRA_ENABLE_SF3D=1` |
+| `MODEL_BACKEND` | Worker | `triposr` (default) |
 | `MC_RESOLUTION` | Worker | Marching cubes resolution (default `320`, auto-falls back to `256` on OOM) |
 | `BEST_OF` | Worker | Optional multi-ratio candidate selection (default `1`) |
 | `NEXORRA_ALLOW_MOCK` | Tests / CI | Must be `1` to run `pipeline="mock"` or `mock_worker.py` |

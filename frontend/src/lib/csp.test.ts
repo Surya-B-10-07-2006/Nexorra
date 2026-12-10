@@ -19,8 +19,7 @@ describe("Content-Security-Policy", () => {
       "encrypted-tbn0.gstatic.com",
       "cdn.hashnode.com",
       "openclip.app",
-      "images.icon-icons.com",
-      "images.seeklogo.com",
+      "avatars.githubusercontent.com",
       "miro.medium.com",
     ]) {
       assert.ok(policy.includes(host), `Expected img-src to allow ${host}`);

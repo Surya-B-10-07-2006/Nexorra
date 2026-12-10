@@ -56,11 +56,11 @@ const TECH_LOGOS: ReadonlyArray<{ name: string; url: string }> = [
   },
   {
     name: "PostgreSQL",
-    url: "https://images.icon-icons.com/2415/PNG/512/postgresql_plain_wordmark_logo_icon_146390.png",
+    url: "https://avatars.githubusercontent.com/u/177543?s=200&v=4",
   },
   {
     name: "ngrok",
-    url: "https://images.seeklogo.com/logo-png/65/2/ngrok-logo-png_seeklogo-653273.png",
+    url: "https://avatars.githubusercontent.com/u/17008982?s=200&v=4",
   },
   {
     name: "Kaggle GPU",
@@ -151,13 +151,13 @@ const BUILT_ITEMS = [
   "Supabase Auth (email/password) with Row Level Security on profiles, projects, assets, and versions",
   "Photo quality scoring (blur, lighting, glare, resolution, framing) and retake tips",
   "Interactive Three.js Studio with GLB/OBJ/STL export and material controls",
-  "Asynchronous FastAPI job queue + GPU worker (SF3D / TripoSR / rembg / OpenCLIP)",
+  "Asynchronous FastAPI job queue + GPU worker (TripoSR / rembg / OpenCLIP)",
 ];
 
 const PLANNED_ITEMS = [
-  "Owner-scoped DELETE /projects/{id} and DELETE /assets/{id} endpoints with storage cleanup",
-  "Supabase Realtime live job progress streaming (pending owner SELECT RLS policy on jobs)",
-  "Multi-view consistency improvements and automated mesh decimation presets",
+  "Multi-view photo fusion (combining multiple angles into a single reconstruction)",
+  "Metric scale calibration from reference markers",
+  "Automated post-processing presets for 3D printing hollowing/base-flattening",
 ];
 
 function Home() {

@@ -80,17 +80,21 @@ pip(
     "omegaconf==2.3.0",
     "einops==0.7.0",
     "Pillow>=10.0",
-    "xatlas",
-    "moderngl",
-    "fast-simplification",
+    "xatlas==0.0.11",
+    "moderngl==5.12.0",
+    "fast-simplification==0.1.12",
 )
 
-# Clone TripoSR (idempotent)
+# Best-effort EGL/GL system libs for headless moderngl UV texture baking
+subprocess.run(["apt-get", "update", "-qq"], check=False)
+subprocess.run(["apt-get", "install", "-y", "-qq", "libegl1", "libgl1"], check=False)
+
+# Clone TripoSR pinned to commit d26c50a (idempotent)
 if not os.path.isdir("/content/TripoSR/tsr"):
     if os.path.isdir("/content/TripoSR"):
         shutil.rmtree("/content/TripoSR")
-    subprocess.check_call(["git", "clone", "--depth", "1",
-        "https://github.com/VAST-AI-Research/TripoSR.git", "/content/TripoSR"])
+    subprocess.check_call(["git", "clone", "https://github.com/VAST-AI-Research/TripoSR.git", "/content/TripoSR"])
+    subprocess.check_call(["git", "-C", "/content/TripoSR", "checkout", "d26c50a"])
 
 # Build torchmcubes against the installed torch (must be after numpy pin)
 pip("--no-build-isolation", "git+https://github.com/tatsy/torchmcubes.git")
@@ -125,6 +129,16 @@ for pkg in (
     print(f"{pkg}: {ver}")
 
 print("dependency check OK")
+try:
+    import moderngl, xatlas  # noqa: F401
+    try:
+        _ctx = moderngl.create_standalone_context()
+    except Exception:
+        _ctx = moderngl.create_standalone_context(backend="egl")
+    _ctx.release()
+    print("UV texture baking: AVAILABLE (xatlas + moderngl GL context OK)")
+except Exception as _bake_exc:
+    print(f"UV texture baking: UNAVAILABLE ({_bake_exc}) — will fall back to vertex colors")
 """
 )
 

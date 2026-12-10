@@ -27,8 +27,7 @@ export function buildContentSecurityPolicy(viteApiUrl?: string): string {
     "https://encrypted-tbn0.gstatic.com",
     "https://cdn.hashnode.com",
     "https://openclip.app",
-    "https://images.icon-icons.com",
-    "https://images.seeklogo.com",
+    "https://avatars.githubusercontent.com",
     "https://miro.medium.com",
   ];
   return [
