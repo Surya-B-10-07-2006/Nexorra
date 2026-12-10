@@ -9,6 +9,17 @@ def test_select_storage_defaults_to_local(tmp_path):
     assert isinstance(s, LocalStorage)
 
 
+def test_local_storage_default_root_is_repo_absolute(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    monkeypatch.chdir(tmp_path)
+    s = select_storage({})
+    assert isinstance(s, LocalStorage)
+    expected = Path(__file__).resolve().parents[2] / "backend" / "storage"
+    assert s.root.is_absolute()
+    assert s.root == expected
+
+
 def test_select_storage_supabase_requires_env():
     with pytest.raises(RuntimeError, match="SUPABASE_URL"):
         select_storage({"STORAGE_BACKEND": "supabase"})

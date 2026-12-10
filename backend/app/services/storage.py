@@ -31,9 +31,17 @@ class Storage:
         raise NotImplementedError
 
 
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_DEFAULT_STORAGE_ROOT = _REPO_ROOT / "backend" / "storage"
+
+
 class LocalStorage(Storage):
-    def __init__(self, root: str = "storage"):
-        self.root = Path(root)
+    def __init__(self, root: str | Path | None = None):
+        if root is None or str(root).strip() == "":
+            self.root = _DEFAULT_STORAGE_ROOT
+        else:
+            p = Path(root)
+            self.root = p if p.is_absolute() else (_REPO_ROOT / p).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
 
     def _path(self, key: str) -> Path:
@@ -150,4 +158,5 @@ def select_storage(env: Mapping[str, str] | None = None) -> Storage:
             supabase_url=source.get("SUPABASE_URL", ""),
             service_role_key=source.get("SUPABASE_SERVICE_ROLE_KEY", ""),
         )
-    return LocalStorage(source.get("STORAGE_ROOT", "storage"))
+    raw_root = source.get("STORAGE_ROOT", "").strip()
+    return LocalStorage(raw_root or None)

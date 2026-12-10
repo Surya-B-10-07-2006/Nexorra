@@ -59,7 +59,7 @@ Nexorra/
 │   ├── app/routers/           # projects, assets, internal worker endpoints, auth_routes
 │   ├── app/services/          # auth, job_queue, job_state, limits, meshops, storage
 │   ├── migrations/            # 0001_init.sql, 0002_supabase_auth.sql, 0003_jobs_realtime.sql
-│   ├── scripts/               # setup_storage_buckets.py (and legacy migration scripts)
+│   ├── scripts/               # setup_storage_buckets.py
 │   └── tests/                 # pytest suite (CI runs against requirements-dev.txt)
 └── worker/                    # Asynchronous GPU reconstruction worker
     ├── nexorra_worker.py      # Poll loop, preprocessing, confidence, quality report, upload
