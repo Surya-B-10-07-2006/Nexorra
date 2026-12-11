@@ -1,46 +1,67 @@
 #!/usr/bin/env python3
-"""Write kaggle_worker.ipynb. Run with: python worker/build_notebook.py"""
+"""Generate the Kaggle and Colab GPU worker notebooks from shared cells."""
 
 import json
 from pathlib import Path
 
-cells = []
+TRIPOSR_COMMIT = "107cefdc244c39106fa830359024f6a2f1c78871"
+REPO_URL = "https://github.com/Surya-B-10-07-2006/Nexorra.git"
+SECRETS = ("DATABASE_URL", "BACKEND_URL", "WORKER_TOKEN")
 
 
-def md(source: str) -> None:
-    cells.append(
-        {
-            "cell_type": "markdown",
-            "id": f"cell-{len(cells)}",
-            "metadata": {},
-            "source": source.splitlines(keepends=True),
-        }
-    )
+def _markdown(platform: str) -> dict:
+    if platform == "kaggle":
+        source = (
+            "# Nexorra GPU worker (Kaggle)\n\n"
+            "**Setup checklist**\n"
+            "- Turn Internet on and select a GPU accelerator.\n"
+            "- Add `DATABASE_URL`, `BACKEND_URL`, and `WORKER_TOKEN` in Kaggle Secrets.\n"
+            "- Set `BACKEND_URL` to the current ngrok URL with no trailing spaces or newlines.\n"
+            "- Run the cells from top to bottom.\n"
+        )
+    else:
+        source = (
+            "# Nexorra GPU worker (Colab backup)\n\n"
+            "**Backup. Not verified on Colab until its first run.**\n\n"
+            "**Setup checklist**\n"
+            "- Turn Internet on and set Runtime → Change runtime type → T4 GPU.\n"
+            "- Add `DATABASE_URL`, `BACKEND_URL`, and `WORKER_TOKEN` in the Secrets tab; turn on "
+            "\"Notebook access\" for each.\n"
+            "- Set `BACKEND_URL` to the current ngrok URL with no trailing spaces or newlines.\n"
+            "- Run the cells from top to bottom.\n"
+        )
+    return {
+        "cell_type": "markdown",
+        "id": "setup-checklist",
+        "metadata": {},
+        "source": source.splitlines(keepends=True),
+    }
 
 
-def code(source: str) -> None:
-    cells.append(
-        {
-            "cell_type": "code",
-            "execution_count": None,
-            "id": f"cell-{len(cells)}",
-            "metadata": {},
-            "outputs": [],
-            "source": source.splitlines(keepends=True),
-        }
-    )
+def _gpu_check(platform: str) -> str:
+    if platform == "colab":
+        return """\
+import importlib.metadata
+import sys
 
+import torch
 
-md(
-    "# Nexorra GPU worker (Kaggle only)\n\n"
-    "**Runtime:** Internet On and GPU on.\n\n"
-    "Add these three Kaggle Secrets: `DATABASE_URL`, `BACKEND_URL`, and `WORKER_TOKEN`.\n\n"
-    "Set `BACKEND_URL` to the current ngrok URL with no trailing spaces or newlines.\n"
-)
+try:
+    transformers_version = importlib.metadata.version("transformers")
+except importlib.metadata.PackageNotFoundError:
+    transformers_version = "not installed"
+print("Python      :", sys.version)
+print("PyTorch     :", torch.__version__)
+print("CUDA        :", torch.version.cuda)
+print("Transformers:", transformers_version)
+if not torch.cuda.is_available():
+    raise SystemExit("No GPU found. Set Runtime, Change runtime type, T4 GPU, then re-run.")
+print("GPU         :", torch.cuda.get_device_name(0))
+"""
+    return """\
+import sys
 
-code(
-    """\
-import sys, torch
+import torch
 
 print("Python :", sys.version)
 print("PyTorch:", torch.__version__)
@@ -51,15 +72,37 @@ if torch.cuda.is_available():
 else:
     raise SystemExit("No CUDA device found. Switch to a GPU runtime and re-run.")
 """
-)
 
-code(
-    """\
+
+def _install_and_clone(platform: str) -> str:
+    work_dir = "/kaggle/working" if platform == "kaggle" else "/content"
+    torchmcubes_error = ""
+    if platform == "colab":
+        torchmcubes_error = """\
+try:
+    pip("--no-build-isolation", "git+https://github.com/tatsy/torchmcubes.git")
+except subprocess.CalledProcessError as exc:
+    raise SystemExit(
+        "torchmcubes build failed in this Colab runtime. "
+        f"Python={sys.version.split()[0]}, torch={torch.__version__}, CUDA={torch.version.cuda}. "
+        "Try Kaggle or an older Colab runtime version."
+    ) from exc
+"""
+    else:
+        torchmcubes_error = """\
+pip("--no-build-isolation", "git+https://github.com/tatsy/torchmcubes.git")
+"""
+    return f"""\
 import importlib.metadata
 import os
 import shutil
 import subprocess
 import sys
+
+import torch
+
+WORK_DIR = {work_dir!r}
+os.environ["WORK_DIR"] = WORK_DIR
 
 def pip(*args):
     res = subprocess.run(
@@ -82,7 +125,7 @@ pip(
     "scikit-build-core",
     "pybind11",
     "ninja",
-    "transformers>=4.35.0,<5.0",
+    "transformers>=4.35.0,<5",
     "huggingface-hub>=0.23.4,<1.0",
     "omegaconf==2.3.0",
     "einops==0.7.0",
@@ -95,8 +138,8 @@ pip(
 subprocess.run(["apt-get", "update", "-qq"], check=False)
 subprocess.run(["apt-get", "install", "-y", "-qq", "libegl1", "libgl1"], check=False)
 
-TRIPOSR_DIR = "/kaggle/working/TripoSR"
-TRIPOSR_COMMIT = "107cefdc244c39106fa830359024f6a2f1c78871"
+TRIPOSR_DIR = os.path.join(WORK_DIR, "TripoSR")
+TRIPOSR_COMMIT = {TRIPOSR_COMMIT!r}
 if not os.path.isdir(os.path.join(TRIPOSR_DIR, ".git")):
     if os.path.isdir(TRIPOSR_DIR):
         shutil.rmtree(TRIPOSR_DIR)
@@ -106,10 +149,9 @@ if not os.path.isdir(os.path.join(TRIPOSR_DIR, ".git")):
 subprocess.check_call(["git", "-C", TRIPOSR_DIR, "fetch", "--depth", "1", "origin", TRIPOSR_COMMIT])
 subprocess.check_call(["git", "-C", TRIPOSR_DIR, "checkout", "--detach", TRIPOSR_COMMIT])
 
-pip("--no-build-isolation", "git+https://github.com/tatsy/torchmcubes.git")
-
-REPO_URL = "https://github.com/Surya-B-10-07-2006/Nexorra.git"
-REPO_DIR = "/kaggle/working/nexorra"
+{torchmcubes_error}
+REPO_URL = {REPO_URL!r}
+REPO_DIR = os.path.join(WORK_DIR, "nexorra")
 NEXORRA_REF = os.environ.get("NEXORRA_REF", "worker-stable").strip() or "worker-stable"
 if not os.path.isfile(os.path.join(REPO_DIR, "worker", "nexorra_worker.py")):
     if os.path.isdir(REPO_DIR):
@@ -126,36 +168,61 @@ for display_name, distribution in (
     ("open_clip", "open_clip_torch"),
     ("trimesh", "trimesh"),
 ):
-    print(f"{display_name}: {importlib.metadata.version(distribution)}")
+    print(f"{{display_name}}: {{importlib.metadata.version(distribution)}}")
 """
-)
 
-code(
-    """\
+
+def _load_secrets(platform: str) -> str:
+    if platform == "kaggle":
+        return f"""\
 import os
 
 from kaggle_secrets import UserSecretsClient
 
 secrets = UserSecretsClient()
-for key in ("DATABASE_URL", "BACKEND_URL", "WORKER_TOKEN"):
-    value = (secrets.get_secret(key) or "").strip()
+for key in {SECRETS!r}:
+    try:
+        value = (secrets.get_secret(key) or "").strip()
+    except Exception as exc:
+        raise RuntimeError(f"{{key}} is missing from Kaggle Secrets.") from exc
     if not value:
-        raise RuntimeError(f"{key} is required")
+        raise RuntimeError(f"{{key}} is missing from Kaggle Secrets.")
     os.environ[key] = value
 os.environ["MODEL_BACKEND"] = "triposr"
 """
-)
+    return f"""\
+import os
 
-code(
-    """\
+from google.colab import userdata
+
+for key in {SECRETS!r}:
+    try:
+        value = (userdata.get(key) or "").strip()
+    except Exception as exc:
+        raise RuntimeError(
+            f'{{key}} is missing or unavailable. Add it in the Secrets tab and turn on "Notebook access".'
+        ) from exc
+    if not value:
+        raise RuntimeError(
+            f'{{key}} is missing or unavailable. Add it in the Secrets tab and turn on "Notebook access".'
+        )
+    os.environ[key] = value
+os.environ["MODEL_BACKEND"] = "triposr"
+"""
+
+
+def _load_provider(platform: str) -> str:
+    work_dir = "/kaggle/working" if platform == "kaggle" else "/content"
+    return f"""\
 import importlib
 import os
 import sys
 
+WORK_DIR = {work_dir!r}
 for path in (
-    "/kaggle/working/nexorra/backend",
-    "/kaggle/working/nexorra/worker",
-    "/kaggle/working/TripoSR",
+    os.path.join(WORK_DIR, "nexorra", "backend"),
+    os.path.join(WORK_DIR, "nexorra", "worker"),
+    os.path.join(WORK_DIR, "TripoSR"),
 ):
     sys.path_importer_cache.pop(path, None)
     if path not in sys.path:
@@ -175,12 +242,12 @@ from providers import get_provider
 
 provider = get_provider()
 provider.load()
-print(f"Provider '{provider.name}' loaded")
+print(f"Provider '{{provider.name}}' loaded")
 """
-)
 
-code(
-    """\
+
+def _poll_worker() -> str:
+    return """\
 import os
 
 from app.db import create_pool, select_database_url
@@ -199,19 +266,49 @@ try:
 finally:
     pool.close()
 """
-)
 
-nb = {
-    "nbformat": 4,
-    "nbformat_minor": 5,
-    "metadata": {
-        "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
-        "accelerator": "GPU",
-        "language_info": {"name": "python"},
-    },
-    "cells": cells,
-}
 
-out = Path(__file__).resolve().parent / "kaggle_worker.ipynb"
-out.write_text(json.dumps(nb, indent=2) + "\n", encoding="utf-8")
-print(out)
+def build_cells(platform: str) -> list[dict]:
+    if platform not in {"kaggle", "colab"}:
+        raise ValueError(f"Unsupported notebook platform: {platform}")
+    sources = (
+        _gpu_check(platform),
+        _install_and_clone(platform),
+        _load_secrets(platform),
+        _load_provider(platform),
+        _poll_worker(),
+    )
+    cells = [_markdown(platform)]
+    for index, source in enumerate(sources):
+        cells.append(
+            {
+                "cell_type": "code",
+                "execution_count": None,
+                "id": f"worker-{index}",
+                "metadata": {},
+                "outputs": [],
+                "source": source.splitlines(keepends=True),
+            }
+        )
+    return cells
+
+
+def write_notebook(platform: str) -> Path:
+    nb = {
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {
+            "kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+            "accelerator": "GPU",
+            "language_info": {"name": "python"},
+        },
+        "cells": build_cells(platform),
+    }
+    out = Path(__file__).resolve().parent / f"{platform}_worker.ipynb"
+    out.write_text(json.dumps(nb, indent=2) + "\n", encoding="utf-8")
+    return out
+
+
+if __name__ == "__main__":
+    for target_platform in ("kaggle", "colab"):
+        print(write_notebook(target_platform))
