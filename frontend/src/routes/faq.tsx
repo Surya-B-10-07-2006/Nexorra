@@ -36,7 +36,7 @@ const FAQS = [
   },
   {
     q: "Which export format should I use (GLB, OBJ, or STL)?",
-    a: "Use GLB for Unity, Unreal Engine, Blender, and web/AR viewers because it preserves textures and vertex colors. Use OBJ for general 3D DCC tools, and STL for 3D printing slicers (STL does not store color or units).",
+    a: "Use GLB for Unity, Unreal Engine, other 3D editors, and web/AR viewers because it preserves textures and vertex colors. Use OBJ for general 3D DCC tools, and STL for 3D printing slicers (STL does not store color or units).",
   },
 ] as const;
 

@@ -1033,6 +1033,31 @@ def _redact_url(url: str) -> str:
     return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, query, parsed.fragment))
 
 
+def _validate_backend_url(value: str, variable_name: str) -> str:
+    import unicodedata
+    import urllib.parse
+
+    if any(unicodedata.category(char) == "Cc" for char in value):
+        raise ValueError(f"{variable_name} must not contain control characters")
+    url = value.strip().rstrip("/")
+    if not url:
+        raise ValueError(f"{variable_name} must be set")
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError as exc:
+        raise ValueError(f"{variable_name} must be a valid http or https URL") from exc
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"{variable_name} must be an http or https URL with a host")
+    return url
+
+
+def _backend_url_from_env() -> str:
+    public_backend = os.environ.get("PUBLIC_BACKEND_URL", "")
+    if public_backend:
+        return _validate_backend_url(public_backend, "PUBLIC_BACKEND_URL")
+    return _validate_backend_url(os.environ.get("BACKEND_URL", ""), "BACKEND_URL")
+
+
 def _http_request(
     url: str,
     *,
@@ -1069,7 +1094,10 @@ def preflight_backend(backend: str, token: str) -> None:
     import json
     import urllib.error
 
-    base = backend.rstrip("/")
+    base = _validate_backend_url(backend, "BACKEND_URL")
+    token = token.strip()
+    if not token:
+        raise ValueError("WORKER_TOKEN must be set")
     health_url = f"{base}/health"
     safe_health = _redact_url(health_url)
     req = urllib.request.Request(
@@ -1078,16 +1106,28 @@ def preflight_backend(backend: str, token: str) -> None:
     )
     status = 0
     body_text = ""
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            status = resp.status
-            body_text = resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as exc:
-        status = exc.code
-        body_text = exc.read().decode("utf-8", errors="replace")
-    except urllib.error.URLError as exc:
-        print(f"Preflight failed for {safe_health} (status=0): {str(exc.reason)[:200]}")
-        raise SystemExit(1)
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                status = resp.status
+                body_text = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            body_text = exc.read().decode("utf-8", errors="replace")
+        except urllib.error.URLError as exc:
+            print(f"Preflight failed for {safe_health} (status=0): {str(exc.reason)[:200]}")
+            raise SystemExit(1)
+
+        if status in (502, 504):
+            print(
+                "The tunnel is up but nothing answers on the backend port. Start the backend "
+                f"(uvicorn on port 8000), run ngrok http 8000, and open {base}/health in a browser."
+            )
+            if attempt < 2:
+                time.sleep(5)
+                continue
+            raise SystemExit(1)
+        break
 
     if "server.allowedHosts" in body_text or "Blocked request" in body_text:
         print("PUBLIC_BACKEND_URL points at the Vite frontend (port 8080). Run: ngrok http 8000")
@@ -1135,6 +1175,8 @@ def preflight_backend(backend: str, token: str) -> None:
 
 
 def _http_upload(backend: str, token: str, asset_id: str, filename: str, data: bytes) -> None:
+    backend = _validate_backend_url(backend, "BACKEND_URL")
+    token = token.strip()
     url = f"{backend.rstrip('/')}/api/internal/assets/{asset_id}/outputs/{filename}"
     _http_request(
         url,
@@ -1146,6 +1188,8 @@ def _http_upload(backend: str, token: str, asset_id: str, filename: str, data: b
 
 
 def _http_download(backend: str, token: str, asset_id: str) -> bytes:
+    backend = _validate_backend_url(backend, "BACKEND_URL")
+    token = token.strip()
     url = f"{backend.rstrip('/')}/api/internal/assets/{asset_id}/input"
     _, data = _http_request(url, headers={"X-Worker-Token": token}, timeout=120)
     return data
@@ -1166,7 +1210,11 @@ def _beat_loop(db, job_id, worker_id, stop: threading.Event):
 def poll_forever(db, worker_id: str, backend: str, token: str, pipeline: str = "gpu", once: bool = False):
     if pipeline == "mock":
         _require_mock_allowed()
-    if not once and backend.startswith(("http://", "https://")):
+    backend = _validate_backend_url(backend, "BACKEND_URL")
+    token = token.strip()
+    if not token:
+        raise ValueError("WORKER_TOKEN must be set")
+    if not once:
         preflight_backend(backend, token)
     if pipeline == "gpu":
         _get_provider().load()
@@ -1206,8 +1254,10 @@ def poll_forever(db, worker_id: str, backend: str, token: str, pipeline: str = "
 
 def main():
     database_url = select_database_url()
-    backend = os.environ.get("PUBLIC_BACKEND_URL") or os.environ["BACKEND_URL"]
-    token = os.environ["WORKER_TOKEN"]
+    backend = _backend_url_from_env()
+    token = os.environ.get("WORKER_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("WORKER_TOKEN must be set")
     worker_id = os.environ.get("WORKER_ID", "kaggle-t4")
     pool = create_pool(database_url)
     try:

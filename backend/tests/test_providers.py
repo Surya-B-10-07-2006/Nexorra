@@ -316,3 +316,44 @@ def test_mock_pipeline_requires_env_flag(monkeypatch, tmp_path):
         run_job(None, {"id": "j1", "asset_id": "a1"}, b"", lambda *_: None, tmp_path, pipeline="mock")
     with pytest.raises(RuntimeError, match="NEXORRA_ALLOW_MOCK=1"):
         poll_forever(None, "w1", "http://127.0.0.1:8000", "tok", pipeline="mock", once=True)
+
+
+def test_preflight_rejects_url_control_characters():
+    from nexorra_worker import preflight_backend
+
+    with pytest.raises(ValueError, match="BACKEND_URL.*control characters"):
+        preflight_backend("https://tunnel.example\r\n", "worker-token")
+
+
+def test_preflight_retries_ngrok_gateway_errors(monkeypatch, capsys):
+    import urllib.error
+
+    import nexorra_worker
+
+    attempts = []
+    sleeps = []
+
+    def fail_with_gateway_error(request, timeout):
+        attempts.append((request, timeout))
+        raise urllib.error.HTTPError(
+            request.full_url,
+            502,
+            "Bad Gateway",
+            None,
+            io.BytesIO(b"ngrok error page"),
+        )
+
+    monkeypatch.setattr(nexorra_worker.urllib.request, "urlopen", fail_with_gateway_error)
+    monkeypatch.setattr(nexorra_worker.time, "sleep", sleeps.append)
+
+    with pytest.raises(SystemExit) as exc_info:
+        nexorra_worker.preflight_backend(" https://tunnel.example/ ", " worker-token ")
+
+    assert exc_info.value.code == 1
+    assert len(attempts) == 3
+    assert sleeps == [5, 5]
+    assert (
+        "The tunnel is up but nothing answers on the backend port. Start the backend "
+        "(uvicorn on port 8000), run ngrok http 8000, and open "
+        "https://tunnel.example/health in a browser."
+    ) in capsys.readouterr().out
