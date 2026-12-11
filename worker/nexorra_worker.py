@@ -963,42 +963,6 @@ def run_job(db, job: dict, image: bytes, upload, work: Path, pipeline: str = "gp
             upload("model_low.glb", glb_low)
         finish("generating", start)
 
-        start = timed("postprocessing")
-        if pipeline == "gpu":
-            try:
-                from postprocess import run_blender_postprocess
-
-                (work / "model.glb").write_bytes(glb)
-                pp_res = run_blender_postprocess(work, work / "model.glb")
-                if pp_res:
-                    if (work / "model.glb").is_file():
-                        glb = (work / "model.glb").read_bytes()
-                        _save_checkpoint(ckpt, "model.glb", glb)
-                        upload("model.glb", glb)
-                    if (work / "model.obj").is_file():
-                        obj = (work / "model.obj").read_bytes()
-                        _save_checkpoint(ckpt, "model.obj", obj)
-                        upload("model.obj", obj)
-                    if (work / "model.stl").is_file():
-                        stl = (work / "model.stl").read_bytes()
-                        _save_checkpoint(ckpt, "model.stl", stl)
-                        upload("model.stl", stl)
-                    if (work / "model_med.glb").is_file():
-                        glb_med = (work / "model_med.glb").read_bytes()
-                        _save_checkpoint(ckpt, "model_med.glb", glb_med)
-                        upload("model_med.glb", glb_med)
-                    if (work / "model_low.glb").is_file():
-                        glb_low = (work / "model_low.glb").read_bytes()
-                        _save_checkpoint(ckpt, "model_low.glb", glb_low)
-                        upload("model_low.glb", glb_low)
-                    if (work / "preview.png").is_file():
-                        upload("preview.png", (work / "preview.png").read_bytes())
-                    if (work / "mesh_stats.json").is_file():
-                        upload("mesh_stats.json", (work / "mesh_stats.json").read_bytes())
-            except Exception as pp_exc:
-                logger.warning("Blender post-processing skipped (%s); continuing with raw mesh", pp_exc)
-        finish("postprocessing", start)
-
         start = timed("confidence")
         blob = _load_checkpoint(ckpt, "confidence.bin")
         if blob is None:

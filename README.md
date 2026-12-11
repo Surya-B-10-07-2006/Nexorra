@@ -147,14 +147,8 @@ npm run dev
 1. `removing_background` (10%): `rembg` isolates the foreground, thresholds alpha at 128, keeps the largest connected component, and applies category-aware framing (`0.85` + square padding for products; `0.90` + tight crop for figurines/characters) → `mask.png`.
 2. `recognizing` (25%): OpenCLIP (`ViT-B-32`) classifies the object label unless `label_locked=true`.
 3. `generating` (55%): `TripoSRProvider` reconstructs the mesh, bakes a 1024 px UV texture atlas via `xatlas` + `moderngl` (falling back to vertex colors if no GL context), exports `model.glb`, `model.obj`, `model.stl`, and generates decimated LODs (`model_med.glb` at 30% faces, `model_low.glb` at 10% faces).
-4. `postprocessing` (78%, optional): `worker/postprocess/blender_stage.py` cleans loose parts, merges doubles, recalculates normals, fills small holes, computes `bmesh` stats (`mesh_stats.json`), exports LODs, and renders a Workbench `preview.png`. Skipped automatically if Blender is unavailable.
-5. `confidence` (88%): `stage_confidence()` projects vertices against `cleaned_fg_mask.png` and checks camera-facing normals (`nz > 0.05`) to write per-vertex float32 values (`1.0` = seen, `0.0` = inferred) into `confidence.bin`. The Three.js viewer (`frontend/src/components/viewer.tsx`) maps `>= 0.5` to teal and `< 0.5` to amber when the Confidence overlay is toggled on.
-6. `uploading` (95%): Uploads outputs via `/api/internal/assets/{asset_id}/outputs/{filename}` and records `quality_report.json` and `match_score`.
-
-### Blender Post-Processing
-- **Two modes:** Tries `import bpy` in-process first; if unavailable, runs `BLENDER_BIN` (or `blender` on `PATH`) as a separate `blender -b -P` subprocess.
-- **Env vars:** `BLENDER_POSTPROCESS` (`auto` default, or `0` to disable), `BLENDER_TIMEOUT` (`120` s), `BLENDER_BAKE_TIMEOUT` (`45` s), `BLENDER_BIN`, `BLENDER_SMOOTH` (`0`), `BLENDER_TARGET_HEIGHT_CM`.
-- **GPL note:** Running Blender as a separate command-line subprocess keeps GPL licensing separation clearer than linking `bpy` in-process.
+4. `confidence` (85%): `stage_confidence()` projects vertices against `cleaned_fg_mask.png` and checks camera-facing normals (`nz > 0.05`) to write per-vertex float32 values (`1.0` = seen, `0.0` = inferred) into `confidence.bin`. The Three.js viewer (`frontend/src/components/viewer.tsx`) maps `>= 0.5` to teal and `< 0.5` to amber when the Confidence overlay is toggled on.
+5. `uploading` (95%): Uploads outputs via `/api/internal/assets/{asset_id}/outputs/{filename}` and records `quality_report.json` and `match_score`.
 
 ---
 

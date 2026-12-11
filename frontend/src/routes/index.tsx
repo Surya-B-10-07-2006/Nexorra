@@ -60,7 +60,7 @@ const TECH_LOGOS: ReadonlyArray<{ name: string; url: string }> = [
   },
   {
     name: "ngrok",
-    url: "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/ngrok-dark.png",
+    url: "https://avatars.githubusercontent.com/u/17008982?s=200&v=4",
   },
   {
     name: "Kaggle GPU",

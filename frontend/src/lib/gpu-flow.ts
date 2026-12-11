@@ -267,7 +267,6 @@ export function mapJobToStudioStageIndex(stage: string, percent: number): number
     if (percent < 66) return 4;
     return 5;
   }
-  if (s === "postprocessing") return 4;
   if (s === "confidence") return 6;
   if (s === "uploading") return 7;
   return 0;

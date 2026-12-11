@@ -96,33 +96,16 @@ def parse_obj(text: str) -> tuple[int, int, bool]:
     return info["vertices"], info["triangles"], info["watertight"]
 
 
-def export_checks(
-    obj_text: str | None,
-    stl_bytes: bytes | None,
-    units: str = "cm",
-    mesh_stats: dict | None = None,
-) -> list[dict]:
+def export_checks(obj_text: str | None, stl_bytes: bytes | None, units: str = "cm") -> list[dict]:
     notes = []
-    if mesh_stats is not None:
-        extents = (mesh_stats.get("bounds") or {}).get("extents") or []
-        info = {
-            "vertices": int(mesh_stats.get("vertices", 0)),
-            "triangles": int(mesh_stats.get("triangles", 0)),
-            "watertight": bool(mesh_stats.get("watertight", False)),
-            "non_manifold_edges": int(mesh_stats.get("non_manifold_edges", 0)),
-            "plausible_bounds": len(extents) == 3 and all(1e-4 < float(e) < 1000.0 for e in extents),
-        }
-    elif obj_text:
-        info = analyze_obj(obj_text)
-    else:
-        info = {
-            "vertices": 0,
-            "triangles": 0,
-            "watertight": False,
-            "non_manifold_edges": 0,
-            "boundary_edges": 0,
-            "plausible_bounds": False,
-        }
+    info = analyze_obj(obj_text) if obj_text else {
+        "vertices": 0,
+        "triangles": 0,
+        "watertight": False,
+        "non_manifold_edges": 0,
+        "boundary_edges": 0,
+        "plausible_bounds": False,
+    }
     triangles = info["triangles"]
     watertight = info["watertight"]
     non_manifold = info["non_manifold_edges"]
